@@ -1,0 +1,32 @@
+import "Srl/Console";
+import "compiler";
+import "shapes-ignore";
+use Srl;
+
+class Gen {
+    preprocess {
+        Spp.astMgr.insertAst(ast { def generated: Int; });
+    }
+}
+
+func useIt {
+    def نقطة: Shapes.Point;
+    def g: Gen;
+    g.generated = نقطة.sum();
+    Console.print("%i\n", g.generated);
+    undefinedName = 5;
+}
+
+Console.print("This root statement must not run.\n");
+def broken: ;
+useIt(5);
+
+func useAlias {
+    def p: Shapes.P;
+    p.x = 1;
+}
+import "localized-ignore.أسس";
+
+func useStrings {
+    String.replace("abc", 'a', 'b');
+}

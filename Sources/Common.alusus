@@ -1,0 +1,246 @@
+/**
+ * @file Sources/Common.alusus
+ * Helpers shared by the language server's front process and its workers.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+import "Srl/Console";
+import "Srl/String";
+import "Srl/Array";
+import "Srl/Fs";
+import "compiler";
+
+@merge module AlususLsp {
+    use Srl;
+    use Core.Basic;
+    use Core.Ast;
+
+    // The project's folder, with a trailing slash, and its entry file. Files under the folder are user files, except
+    // for the ones under its `.apm` folder, which are packages.
+    def workspaceDir: String;
+    def entryFile: String;
+
+    // The root statements of user files that the root execution filter stopped from running. They're checked for
+    // errors after loading, without running them.
+    def skippedRootStatements: Array[ref[Node]];
+
+    // stdout is redirected to stderr, so logs show up in the editor's output panel for the server.
+    func log(message: CharsPtr) {
+        Console.print("[alusus-lsp %i] %s\n", Posix.getpid(), message);
+        Posix.flush(0);
+    }
+
+    func startsWith(str: ref[String], prefix: CharsPtr): Bool {
+        return String.compare(str.buf, prefix, String.getLength(prefix)) == 0;
+    }
+
+    func endsWith(str: ref[String], suffix: CharsPtr): Bool {
+        var length: ArchInt = str.getLength();
+        var suffixLength: ArchInt = String.getLength(suffix);
+        if suffixLength > length return false;
+        return String.compare(str.buf~cnt(length - suffixLength)~ptr, suffix) == 0;
+    }
+
+    func isUserFile(path: ref[String]): Bool {
+        if workspaceDir.getLength() == 0 return false;
+        if !startsWith(path, workspaceDir.buf) return false;
+        var apmDir: String = workspaceDir + ".apm/";
+        return !startsWith(path, apmDir.buf);
+    }
+
+    func isSourceFile(path: ref[String]): Bool {
+        return endsWith(path, ".alusus") || endsWith(path, ".أسس");
+    }
+
+    //==========================================================================
+    // Characters
+
+    // Identifier characters: ASCII letters, digits and underscores, plus every byte of a non-ASCII UTF-8 character.
+    func isIdentifierByte(c: Char): Bool {
+        if c >= 'a' && c <= 'z' return true;
+        if c >= 'A' && c <= 'Z' return true;
+        if c >= '0' && c <= '9' return true;
+        if c == '_' return true;
+        return c~cast[Int] >= 0x80;
+    }
+
+    // Returns the number of characters (code points) in the given UTF-8 bytes. LSP positions count UTF-16 code units,
+    // which matches for every character in the basic multilingual plane, including Arabic.
+    func countChars(s: CharsPtr, byteCount: ArchInt): Int {
+        var count: Int = 0;
+        def i: ArchInt;
+        for i = 0, i < byteCount && s~cnt(i) != 0, ++i {
+            if (s~cnt(i)~cast[Int] & 0xC0) != 0x80 { ++count }
+        }
+        return count;
+    }
+
+    // Returns the byte offset of the given character (code point) index within a UTF-8 string.
+    func charIndexToByteOffset(s: CharsPtr, charIndex: Int): ArchInt {
+        var count: Int = 0;
+        def i: ArchInt;
+        for i = 0, s~cnt(i) != 0, ++i {
+            if (s~cnt(i)~cast[Int] & 0xC0) != 0x80 {
+                if count == charIndex return i;
+                ++count;
+            }
+        }
+        return i;
+    }
+
+    //==========================================================================
+    // URIs
+
+    func hexDigit(value: Int): Char {
+        if value < 10 return ('0'~cast[Int] + value)~cast[Char];
+        return ('A'~cast[Int] + value - 10)~cast[Char];
+    }
+
+    func uriToPath(uri: ref[String]): String {
+        def result: String;
+        var start: ArchInt = 0;
+        if startsWith(uri, "file://") start = 7;
+        def i: ArchInt;
+        for i = start, i < uri.getLength(), ++i {
+            var c: Char = uri(i);
+            if c == '%' && i + 2 < uri.getLength() {
+                var high: Int = String.parseHexDigit(uri(i + 1));
+                var low: Int = String.parseHexDigit(uri(i + 2));
+                if high >= 0 && low >= 0 {
+                    result += (high * 16 + low)~cast[Char];
+                    i += 2;
+                    continue;
+                }
+            }
+            result += c;
+        }
+        return result;
+    }
+
+    func pathToUri(path: ref[String]): String {
+        var result: String = "file://";
+        def i: ArchInt;
+        for i = 0, i < path.getLength(), ++i {
+            var c: Char = path(i);
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' {
+                result += c;
+            } else {
+                result += '%';
+                result += hexDigit(c~cast[Int] >> 4);
+                result += hexDigit(c~cast[Int] & 15);
+            }
+        }
+        return result;
+    }
+
+    func getAbsolutePath(path: ref[String]): String {
+        def buf: array[Char, 4096];
+        if Fs.getAbsolutePath(path.buf, buf~ptr) == 0 return path;
+        return String(buf~ptr);
+    }
+
+    //==========================================================================
+    // AST Locations
+
+    // Finds the location of a node, which is the outermost record of the node's own location, or that of its first
+    // descendant that has one, or that of its closest owner that has one.
+    func findLocation(node: ref[Node], result: ref[SourceLocationInfo]): Bool {
+        if node~ptr == 0 return false;
+        if findOwnLocation(node, result) return true;
+        def owner: ref[Node](node.owner);
+        while owner~ptr != 0 {
+            var locations: Array[SourceLocationInfo] = owner.getSourceLocations();
+            if locations.getLength() > 0 {
+                result = locations(0);
+                return true;
+            }
+            owner~no_deref = owner.owner;
+        }
+        return false;
+    }
+
+    func findOwnLocation(node: ref[Node], result: ref[SourceLocationInfo]): Bool {
+        var locations: Array[SourceLocationInfo] = node.getSourceLocations();
+        if locations.getLength() > 0 {
+            result = locations(0);
+            return true;
+        }
+        def container: ref[Containing[Node]](getInterface[node, Containing[Node]]);
+        if container~ptr == 0 return false;
+        def i: Int;
+        for i = 0, i < container.getElementCount()~cast[Int], ++i {
+            def child: ref[Node](container.getElement(i));
+            if child~ptr == 0 || child.owner~ptr != node~ptr continue;
+            if findOwnLocation(child, result) return true;
+        }
+        return false;
+    }
+
+    func findPath(node: ref[Node]): String {
+        def location: SourceLocationInfo;
+        if findLocation(node, location) return location.filename;
+        return String();
+    }
+
+    //==========================================================================
+    // Root Execution Filter
+
+    // Libraries run their root statements normally, while user files only run the statements that import other
+    // files (directly or inside `if` statements), so that the project's dependencies get loaded without running the
+    // project itself. User modules aren't initialized either.
+    func filterRootElement(element: ref[Node]): Bool {
+        var path: String = findPath(element);
+        if !isUserFile(path) return true;
+        if isDerivedFrom[element, Definition] return false;
+        if isImportStatement(element) return true;
+        skippedRootStatements.add(element);
+        return false;
+    }
+
+    func isImportCallee(callee: ref[Node]): Bool {
+        def identifier: ref[Identifier];
+        if isDerivedFrom[callee, Identifier] {
+            identifier~no_deref = castRef[callee, Identifier];
+        } else if isDerivedFrom[callee, LinkOperator] {
+            def second: ref[Node](castRef[callee, LinkOperator].second);
+            if !isDerivedFrom[second, Identifier] return false;
+            identifier~no_deref = castRef[second, Identifier];
+        } else {
+            return false;
+        }
+        def name: ref[String](identifier.value.value);
+        return name == "importFile" || name == "importPackage" || name == "اشمل_ملفا" || name == "اشمل_حزمة";
+    }
+
+    func isImportStatement(statement: ref[Node]): Bool {
+        if statement~ptr == 0 return true;
+        if isDerivedFrom[statement, ParamPass] {
+            return isImportCallee(castRef[statement, ParamPass].operand);
+        }
+        if isDerivedFrom[statement, Spp.Ast.IfStatement] {
+            def ifStatement: ref[Spp.Ast.IfStatement](castRef[statement, Spp.Ast.IfStatement]);
+            return isImportBody(ifStatement.ifBody) && isImportBody(ifStatement.elseBody);
+        }
+        return false;
+    }
+
+    func isImportBody(body: ref[Node]): Bool {
+        if body~ptr == 0 return true;
+        if isDerivedFrom[body, Spp.Ast.Block] {
+            def container: ref[Containing[Node]](getInterface[body, Containing[Node]]);
+            def i: Int;
+            for i = 0, i < container.getElementCount()~cast[Int], ++i {
+                if !isImportStatement(container.getElement(i)) return false;
+            }
+            return true;
+        }
+        return isImportStatement(body);
+    }
+}

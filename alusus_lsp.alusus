@@ -1,0 +1,25 @@
+/**
+ * @file alusus-lsp
+ * Launcher of the Alusus language server. The server needs the `jitCompileThread=0` option, which the line above
+ * passes. If it's started without it, it restarts itself with it.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+import "Apm";
+Apm.importPackage("Alusus/Json@0.3");
+Apm.importPackage("Alusus/Posix@0.1");
+
+import "Sources/Transport";
+import "Sources/Common";
+import "Sources/Keywords";
+import "Sources/Analysis";
+import "Sources/Worker";
+import "Sources/Server";
+
+AlususLsp.main();

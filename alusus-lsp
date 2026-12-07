@@ -1,0 +1,13 @@
+#!/bin/sh
+# Starts the language server against a development build of the compiler, for testing with an editor. Set ALUSUS_DEV to
+# use a checkout of the compiler other than the default one.
+
+#A=${ALUSUS_DEV:-/سرمد/مشاريع/لـغة_الأسس/الـأسس}
+#I=$A/AlususBuild/Intermediate/x64-linux-debug
+#export LD_LIBRARY_PATH=$I/Core:$I/Spp:$A/AlususBuild/Install/x64-linux-debug/Lib
+#export ALUSUS_LIBS=$A/AlususBuild/Install/x64-linux-debug/Lib:$A/Sources/Srt:$I/Spp
+
+# Run from the folder of this script, where apm finds the local packages in `.apm`. readlink resolves symlinks to the
+# script, so it can be linked from somewhere in PATH.
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+exec alusus --opt jitCompileThread=0 alusus_lsp.alusus "$@"

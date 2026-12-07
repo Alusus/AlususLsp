@@ -1,0 +1,512 @@
+/**
+ * @file Sources/Server.alusus
+ * The front process of the language server. It talks to the editor over stdin/stdout and keeps no project state
+ * of its own. Each (re)load of the project happens in a worker forked from this process, so every load starts from a
+ * clean compiler state, with the library files of previous loads already imported. The previous worker keeps
+ * answering requests until the new one is ready.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+import "Srl/String";
+import "Srl/StringBuilder";
+import "Srl/Array";
+import "Srl/Map";
+import "Srl/Memory";
+import "Srl/Fs";
+import "Srl/refs";
+import "Srl/Time";
+
+@merge module AlususLsp {
+    use Srl;
+
+    def JIT_COMPILE_THREAD_OPTION: "jitCompileThread=0";
+    def LOAD_TIMEOUT_SECONDS: 120;
+
+    class Worker {
+        def pid: Int[32];
+        def toFd: Int[32];
+        def fromFd: Int[32];
+        def reader: Transport.Reader;
+        def startTime: Int[64];
+        // The serialized ids of the requests forwarded to this worker and not answered yet.
+        def pendingIds: Array[String];
+    }
+
+    def lspOutFd: Int[32];
+    def clientReader: Transport.Reader;
+    def activeWorker: SrdRef[Worker];
+    def loadingWorker: SrdRef[Worker];
+    def queuedRequests: Array[Json];
+    def documents: Map[String, String];
+    def publishedUris: Array[String];
+    def initialized: Bool;
+    def exitRequested: Bool;
+    def preloadingEnabled: Bool;
+
+    //==========================================================================
+    // Sending
+
+    func sendToClient(message: ref[Json]) {
+        Transport.send(lspOutFd, message);
+    }
+
+    func sendResult(id: ref[Json], result: ref[Json]) {
+        var response: Json = Json.makeObject();
+        response.set("jsonrpc", Json.makeString("2.0"));
+        response.set("id", id);
+        response.set("result", result);
+        sendToClient(response);
+    }
+
+    // Sends an error response for a request whose id is already serialized.
+    func sendError(serializedId: ref[String], code: Int, message: CharsPtr) {
+        var body: String = String("{\"jsonrpc\":\"2.0\",\"id\":") + serializedId.buf + ",\"error\":{\"code\":";
+        body += code~cast[Int[64]];
+        body += ",\"message\":";
+        body += Json.makeString(message).rawValue.buf;
+        body += "}}";
+        Transport.send(lspOutFd, body);
+    }
+
+    func sendNotification(method: CharsPtr, params: ref[Json]) {
+        var message: Json = Json.makeObject();
+        message.set("jsonrpc", Json.makeString("2.0"));
+        message.set("method", Json.makeString(method));
+        message.set("params", params);
+        sendToClient(message);
+    }
+
+    //==========================================================================
+    // Workers
+
+    // Makes the current process get killed when its parent dies, so workers don't outlive the server.
+    func dieWithParent() {
+        if String.compare(Process.platform, "linux") == 0 Posix.prctl(Posix.PR_SET_PDEATHSIG, Posix.SIGKILL);
+    }
+
+    func startWorker(): SrdRef[Worker] {
+        def toFds: array[Int[32], 2];
+        def fromFds: array[Int[32], 2];
+        Posix.pipe(toFds~ptr);
+        Posix.pipe(fromFds~ptr);
+        Posix.flush(0);
+        var pid: Int[32] = Posix.fork();
+        if pid == 0 {
+            // The worker only talks to the server through its own pipes.
+            Posix.close(toFds(1));
+            Posix.close(fromFds(0));
+            Posix.close(lspOutFd);
+            Posix.close(Posix.STDIN);
+            if !activeWorker.isNull() {
+                Posix.close(activeWorker.toFd);
+                Posix.close(activeWorker.fromFd);
+            }
+            dieWithParent();
+            runWorker(toFds(0), fromFds(1));
+            Posix.exitNow(0);
+        }
+        Posix.close(toFds(0));
+        Posix.close(fromFds(1));
+        var worker: SrdRef[Worker] = SrdRef[Worker].construct();
+        worker.pid = pid;
+        worker.toFd = toFds(1);
+        worker.fromFd = fromFds(0);
+        worker.reader.init(fromFds(0));
+        worker.startTime = Time.getTimestamp(0);
+        log(String.format("Started worker %i to load %s", pid, entryFile.buf).buf);
+        return worker;
+    }
+
+    // Kills a worker and answers its pending requests with an error.
+    func stopWorker(worker: ref[Worker], reason: CharsPtr) {
+        Posix.kill(worker.pid, Posix.SIGKILL);
+        Posix.waitpid(worker.pid, 0~cast[ptr[Int[32]]], 0);
+        Posix.close(worker.toFd);
+        Posix.close(worker.fromFd);
+        def i: ArchInt;
+        for i = 0, i < worker.pendingIds.getLength(), ++i {
+            sendError(worker.pendingIds(i), -32603, reason);
+        }
+        worker.pendingIds.clear();
+    }
+
+    func startProjectLoad() {
+        if entryFile.getLength() == 0 return;
+        if !loadingWorker.isNull() stopWorker(loadingWorker.obj, "The project is being reloaded.");
+        loadingWorker = startWorker();
+    }
+
+    func forwardRequest(message: ref[Json]) {
+        if activeWorker.isNull() {
+            if entryFile.getLength() == 0 {
+                // There's no project to answer from.
+                sendResult(message("id"), Json.makeNull());
+            } else {
+                queuedRequests.add(message);
+            }
+            return;
+        }
+        var body: String = message.toString();
+        activeWorker.pendingIds.add(message("id").toString());
+        if !Transport.send(activeWorker.toFd, body) {
+            onWorkerExited(activeWorker);
+        }
+    }
+
+    func publishDiagnostics(list: ref[Json]) {
+        def newUris: Array[String];
+        def i: ArchInt;
+        for i = 0, i < list.getLength(), ++i {
+            sendNotification("textDocument/publishDiagnostics", list(i));
+            newUris.add(list(i)("uri")~cast[String]);
+        }
+        // Clear the diagnostics of the files that no longer have any.
+        for i = 0, i < publishedUris.getLength(), ++i {
+            if newUris.findPos(publishedUris(i)) != -1 continue;
+            var params: Json = Json.makeObject();
+            params.set("uri", Json.makeString(publishedUris(i).buf));
+            params.set("diagnostics", Json.makeArray());
+            sendNotification("textDocument/publishDiagnostics", params);
+        }
+        publishedUris = newUris;
+    }
+
+    // Imports the libraries the project uses into this process, so future workers start with them already loaded.
+    // Imports only ever add to the compiler's state, so a library that the project no longer uses stays loaded
+    // until the server restarts.
+    func preloadLibraries(files: ref[Json]) {
+        if !preloadingEnabled return;
+        var imported: Array[String] = Core.getImportedFiles();
+        def i: ArchInt;
+        for i = 0, i < files.getLength(), ++i {
+            var path: String = files(i);
+            if imported.findPos(path) != -1 || !Fs.exists(path.buf) continue;
+            log(String.format("Preloading %s", path.buf).buf);
+            Core.importFile(path.buf);
+            imported = Core.getImportedFiles();
+        }
+    }
+
+    func onWorkerReady(worker: SrdRef[Worker], params: ref[Json]) {
+        if loadingWorker.obj~ptr != worker.obj~ptr return;
+        log(String.format("Worker %i is ready", worker.pid).buf);
+        if !activeWorker.isNull() stopWorker(activeWorker.obj, "The project was reloaded.");
+        activeWorker = worker;
+        loadingWorker.release();
+        publishDiagnostics(params("diagnostics"));
+        var queued: Array[Json] = queuedRequests;
+        queuedRequests.clear();
+        def i: ArchInt;
+        for i = 0, i < queued.getLength(), ++i forwardRequest(queued(i));
+        preloadLibraries(params("libraryFiles"));
+    }
+
+    func onWorkerExited(worker: SrdRef[Worker]) {
+        log(String.format("Worker %i exited", worker.pid).buf);
+        stopWorker(worker.obj, "The language server's worker exited.");
+        if activeWorker.obj~ptr == worker.obj~ptr {
+            activeWorker.release();
+            if loadingWorker.isNull() startProjectLoad();
+        } else if loadingWorker.obj~ptr == worker.obj~ptr {
+            loadingWorker.release();
+            // Loading crashed or timed out, most likely in the project's preprocess code. Tell the user, and keep
+            // answering from the previous worker.
+            var diagnostic: Json = Json.makeObject();
+            diagnostic.set("range", makeRange(1, 1, 0));
+            diagnostic.set("severity", Json.makeInt(1));
+            diagnostic.set("source", Json.makeString("alusus"));
+            diagnostic.set("message", Json.makeString(
+                "The language server failed to load the project. Its preprocess code may have crashed or hung."
+            ));
+            var diagnostics: Json = Json.makeArray();
+            diagnostics.add(diagnostic);
+            var params: Json = Json.makeObject();
+            params.set("uri", Json.makeString(pathToUri(entryFile).buf));
+            params.set("diagnostics", diagnostics);
+            var list: Json = Json.makeArray();
+            list.add(params);
+            publishDiagnostics(list);
+            // Requests that were waiting for this worker get answered with nothing.
+            var queued: Array[Json] = queuedRequests;
+            queuedRequests.clear();
+            def i: ArchInt;
+            for i = 0, i < queued.getLength(), ++i forwardRequest(queued(i));
+        }
+    }
+
+    func handleWorkerInput(worker: SrdRef[Worker]) {
+        if !worker.reader.fill() {
+            onWorkerExited(worker);
+            return;
+        }
+        def body: String;
+        while worker.reader.next(body) {
+            var message: Json = body.buf;
+            if !message.isObject() continue;
+            if message("method")~cast[String] == WORKER_READY_METHOD {
+                onWorkerReady(worker, message("params"));
+                continue;
+            }
+            var pendingIndex: ArchInt = worker.pendingIds.findPos(message("id").toString());
+            if pendingIndex != -1 worker.pendingIds.remove(pendingIndex);
+            Transport.send(lspOutFd, body);
+        }
+    }
+
+    //==========================================================================
+    // Client Messages
+
+    // Returns the text of a line up to the given character, from the editor's copy of the document if open.
+    func getLinePrefix(uri: ref[String], line: Int, character: Int): String {
+        def text: String;
+        var index: ArchInt = documents.findPos(uri);
+        if index != -1 {
+            text = documents.valAt(index);
+        } else {
+            var path: String = uriToPath(uri);
+            if Fs.exists(path.buf) text = Fs.readFile(path.buf);
+        }
+        var lines: Array[String] = text.split("\n");
+        if line < 0 || line >= lines.getLength() return String();
+        def lineText: ref[String](lines(line));
+        return lineText.slice(0, charIndexToByteOffset(lineText.buf, character));
+    }
+
+    func handleInitialize(message: ref[Json]) {
+        if workspaceDir.getLength() == 0 {
+            var rootUri: String = message("params")("rootUri");
+            if rootUri.getLength() > 0 workspaceDir = uriToPath(rootUri);
+        }
+        if workspaceDir.getLength() > 0 {
+            workspaceDir = getAbsolutePath(workspaceDir);
+            if !endsWith(workspaceDir, "/") workspaceDir += "/";
+            // Local apm packages are looked up relative to the working directory.
+            Posix.chdir(workspaceDir.buf);
+        }
+        if entryFile.getLength() > 0 && !startsWith(entryFile, "/") {
+            entryFile = workspaceDir + entryFile.buf;
+        }
+        log(String.format("Workspace: %s, entry: %s", workspaceDir.buf, entryFile.buf).buf);
+
+        var sync: Json = Json.makeObject();
+        sync.set("openClose", Json.makeBool(true));
+        // Full document sync. Only the text before the cursor is used, for completion.
+        sync.set("change", Json.makeInt(1));
+        sync.set("save", Json.makeBool(true));
+        var triggers: Json = Json.makeArray();
+        triggers.add(Json.makeString("."));
+        var completion: Json = Json.makeObject();
+        completion.set("triggerCharacters", triggers);
+        var capabilities: Json = Json.makeObject();
+        capabilities.set("textDocumentSync", sync);
+        capabilities.set("hoverProvider", Json.makeBool(true));
+        capabilities.set("definitionProvider", Json.makeBool(true));
+        capabilities.set("documentSymbolProvider", Json.makeBool(true));
+        capabilities.set("completionProvider", completion);
+        var serverInfo: Json = Json.makeObject();
+        serverInfo.set("name", Json.makeString("alusus-lsp"));
+        var result: Json = Json.makeObject();
+        result.set("capabilities", capabilities);
+        result.set("serverInfo", serverInfo);
+        sendResult(message("id"), result);
+    }
+
+    func handleClientMessage(body: ref[String]) {
+        var message: Json = body.buf;
+        if !message.isObject() return;
+        var method: String = message("method");
+        var isRequest: Bool = message.has("id");
+        def params: ref[Json](message("params"));
+        if params.isMissing() && (startsWith(method, "textDocument/") || startsWith(method, "workspace/")) {
+            if isRequest sendResult(message("id"), Json.makeNull());
+            return;
+        }
+
+        if method == "initialize" {
+            handleInitialize(message);
+        } else if method == "initialized" {
+            initialized = true;
+            startProjectLoad();
+        } else if method == "shutdown" {
+            sendResult(message("id"), Json.makeNull());
+        } else if method == "exit" {
+            exitRequested = true;
+        } else if method == "textDocument/didOpen" {
+            def document: ref[Json](params("textDocument"));
+            var uri: String = document("uri");
+            documents.set(uri, document("text")~cast[String]);
+            if entryFile.getLength() == 0 {
+                // Without an entry from the command line, the first opened source file becomes the entry.
+                var path: String = uriToPath(uri);
+                if isSourceFile(path) {
+                    entryFile = path;
+                    if initialized startProjectLoad();
+                }
+            }
+        } else if method == "textDocument/didChange" {
+            def changes: ref[Json](params("contentChanges"));
+            if changes.getLength() > 0 {
+                documents.set(
+                    params("textDocument")("uri")~cast[String], changes(changes.getLength() - 1)("text")~cast[String]
+                );
+            }
+        } else if method == "textDocument/didClose" {
+            documents.remove(params("textDocument")("uri")~cast[String]);
+        } else if method == "textDocument/didSave" {
+            var path: String = uriToPath(params("textDocument")("uri")~cast[String]);
+            if initialized && isSourceFile(path) startProjectLoad();
+        } else if method == "workspace/didChangeWatchedFiles" {
+            if initialized startProjectLoad();
+        } else if method == "textDocument/completion" {
+            var linePrefix: String = getLinePrefix(
+                params("textDocument")("uri")~cast[String],
+                params("position")("line")~cast[Int], params("position")("character")~cast[Int]
+            );
+            params.set("linePrefix", Json.makeString(linePrefix.buf));
+            forwardRequest(message);
+        } else if method == "textDocument/hover" || method == "textDocument/definition"
+        || method == "textDocument/documentSymbol" {
+            forwardRequest(message);
+        } else if isRequest {
+            var id: String = message("id").toString();
+            sendError(id, -32601, "Method not supported.");
+        }
+    }
+
+    //==========================================================================
+    // Main Loop
+
+    func runServer() {
+        def fds: array[Posix.PollFd, 3];
+        while !exitRequested {
+            var active: SrdRef[Worker] = activeWorker;
+            var loading: SrdRef[Worker] = loadingWorker;
+            var count: Int = 1;
+            fds(0).fd = Posix.STDIN;
+            fds(0).events = Posix.POLLIN;
+            fds(0).revents = 0;
+            var activeIndex: Int = -1;
+            var loadingIndex: Int = -1;
+            if !active.isNull() {
+                activeIndex = count;
+                fds(count).fd = active.fromFd;
+                fds(count).events = Posix.POLLIN;
+                fds(count).revents = 0;
+                ++count;
+            }
+            if !loading.isNull() {
+                loadingIndex = count;
+                fds(count).fd = loading.fromFd;
+                fds(count).events = Posix.POLLIN;
+                fds(count).revents = 0;
+                ++count;
+            }
+
+            if Posix.poll(fds~ptr, count~cast[ArchWord], 1000) > 0 {
+                if fds(0).revents != 0 {
+                    if !clientReader.fill() break;
+                    def body: String;
+                    while clientReader.next(body) && !exitRequested handleClientMessage(body);
+                }
+                // A worker may have been replaced while handling the client's messages.
+                if activeIndex != -1 && fds(activeIndex).revents != 0 && activeWorker.obj~ptr == active.obj~ptr {
+                    handleWorkerInput(active);
+                }
+                if loadingIndex != -1 && fds(loadingIndex).revents != 0 && loadingWorker.obj~ptr == loading.obj~ptr {
+                    handleWorkerInput(loading);
+                }
+            }
+
+            if !loadingWorker.isNull() && Time.getTimestamp(0) - loadingWorker.startTime > LOAD_TIMEOUT_SECONDS {
+                log("Loading the project timed out.");
+                onWorkerExited(loadingWorker);
+            }
+        }
+        if !loadingWorker.isNull() stopWorker(loadingWorker.obj, "The server is exiting.");
+        if !activeWorker.isNull() stopWorker(activeWorker.obj, "The server is exiting.");
+    }
+
+    //==========================================================================
+    // Startup
+
+    // The preprocess JIT compiles on a separate thread by default, which doesn't survive fork, so the server must run
+    // with `--opt jitCompileThread=0`. If it wasn't started that way, it restarts itself with that option.
+    func getProcessArg(index: Int): CharsPtr {
+        return Process.args~cnt(index)~cast[CharsPtr];
+    }
+
+    func ensureForkableJit(): Bool {
+        def i: Int;
+        for i = 0, i < Process.optionCount, ++i {
+            if String.compare(Process.options~cnt(i)~cast[CharsPtr], JIT_COMPILE_THREAD_OPTION) == 0 return true;
+        }
+        var argv: ptr[array[CharsPtr]] = Memory.alloc(CharsPtr~size * (Process.argCount + 3))~cast[ptr[array[CharsPtr]]];
+        argv~cnt(0) = getProcessArg(0);
+        argv~cnt(1) = "--opt";
+        argv~cnt(2) = JIT_COMPILE_THREAD_OPTION;
+        for i = 1, i < Process.argCount, ++i argv~cnt(i + 2) = getProcessArg(i);
+        argv~cnt(Process.argCount + 2) = 0;
+        Posix.flush(0);
+        Posix.execvp(getProcessArg(0), argv);
+        log("Failed to restart with the jitCompileThread=0 option.");
+        return false;
+    }
+
+    // Returns the arguments that follow the script, skipping the compiler's own options before it.
+    func getScriptArgs(): Array[String] {
+        def result: Array[String];
+        var i: Int = 1;
+        while i < Process.argCount {
+            var arg: CharsPtr = getProcessArg(i);
+            if String.compare(arg, "--opt") == 0 || String.compare(arg, "--خيار") == 0
+            || String.compare(arg, "--log") == 0 || String.compare(arg, "--تدوين") == 0 {
+                i += 2;
+            } else if String.compare(arg, "--", 2) == 0 {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        // Skip the script itself.
+        for i = i + 1, i < Process.argCount, ++i result.add(String(getProcessArg(i)));
+        return result;
+    }
+
+    func main() {
+        if !ensureForkableJit() Posix.exitNow(1);
+        // Writing to a dead worker should fail with an error instead of killing the server.
+        Posix.signal(Posix.SIGPIPE, Posix.SIG_IGN);
+
+        // Keep stdout for the editor, and send everything else printed to stdout (notices, preprocess output, logs)
+        // to stderr.
+        Posix.flush(0);
+        lspOutFd = Posix.dup(Posix.STDOUT);
+        Posix.dup(Posix.STDERR, Posix.STDOUT);
+        clientReader.init(Posix.STDIN);
+
+        preloadingEnabled = true;
+        var args: Array[String] = getScriptArgs();
+        def i: ArchInt;
+        for i = 0, i < args.getLength(), ++i {
+            if args(i) == "--no-preload" {
+                preloadingEnabled = false;
+            } else if workspaceDir.getLength() == 0 {
+                workspaceDir = args(i);
+            } else if entryFile.getLength() == 0 {
+                entryFile = args(i);
+            }
+        }
+
+        Core.setRootExecutionFilter(filterRootElement~ptr);
+        log("Started.");
+        runServer();
+        log("Exiting.");
+        Posix.exitNow(0);
+    }
+}

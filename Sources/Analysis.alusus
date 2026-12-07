@@ -1,0 +1,1653 @@
+/**
+ * @file Sources/Analysis.alusus
+ * The worker side of the language server: loads the project, collects its notices, indexes the AST of the user
+ * files, and answers queries about it.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+import "Srl/Console";
+import "Srl/String";
+import "Srl/Array";
+import "Srl/Map";
+import "Srl/Fs";
+import "Srl/refs";
+import "compiler";
+
+@merge module AlususLsp {
+    use Srl;
+    use Core.Basic;
+    use Core.Ast;
+
+    def rootScope: ptr[Node];
+
+    //==========================================================================
+    // Notices
+
+    class CollectedNotice {
+        def code: String;
+        def severity: Int;
+        def description: String;
+        def locations: Array[SourceLocationInfo];
+    }
+
+    def collectedNotices: Array[SrdRef[CollectedNotice]];
+
+    func collectNotice(notice: ref[Core.Notices.Notice]) {
+        var collected: SrdRef[CollectedNotice] = SrdRef[CollectedNotice].construct();
+        collected.code = notice.getCode();
+        collected.severity = notice.getSeverity();
+        collected.description = notice.getDescription();
+        collected.locations = notice.getSourceLocations();
+        collectedNotices.add(collected);
+    }
+
+    //==========================================================================
+    // Source Files
+
+    class SourceFile {
+        def lines: Array[String];
+    }
+
+    def sourceFiles: Map[String, SrdRef[SourceFile]];
+
+    func getSourceFile(path: ref[String]): ref[SourceFile] {
+        var index: ArchInt = sourceFiles.findPos(path);
+        if index != -1 return sourceFiles.valAt(index).obj;
+        var file: SrdRef[SourceFile] = SrdRef[SourceFile].construct();
+        if Fs.exists(path.buf) {
+            var content: String = Fs.readFile(path.buf);
+            file.lines = content.split("\n");
+            def i: ArchInt;
+            for i = 0, i < file.lines.getLength(), ++i {
+                if endsWith(file.lines(i), "\r") {
+                    file.lines.set(i, file.lines(i).slice(0, file.lines(i).getLength() - 1));
+                }
+            }
+        }
+        sourceFiles.set(path, file);
+        return file.obj;
+    }
+
+    // Returns the given line (starting from 1) of a source file, or an empty string if not available.
+    func getSourceLine(path: ref[String], line: Int): String {
+        def file: ref[SourceFile](getSourceFile(path));
+        if line < 1 || line > file.lines.getLength() return String();
+        return file.lines(line - 1);
+    }
+
+    // Finds a whole word within a line, starting from the given byte offset. Returns the byte offset or -1.
+    func findWord(line: ref[String], word: ref[String], from: ArchInt): ArchInt {
+        var wordLength: ArchInt = word.getLength();
+        if wordLength == 0 return -1;
+        while from <= line.getLength() {
+            var pos: ArchInt = line.find(from, word.buf);
+            if pos == -1 return -1;
+            var startsWord: Bool = pos == 0 || !isIdentifierByte(line(pos - 1));
+            var endsWord: Bool = !isIdentifierByte(line(pos + wordLength));
+            if startsWord && endsWord return pos;
+            from = pos + 1;
+        }
+        return -1;
+    }
+
+    // Returns the number of characters of the token starting at the given column (from 1) of a line.
+    func getTokenLength(line: ref[String], column: Int): Int {
+        var start: ArchInt = charIndexToByteOffset(line.buf, column - 1);
+        var end: ArchInt = start;
+        while end < line.getLength() && isIdentifierByte(line(end)) { ++end }
+        if end == start return 1;
+        return countChars(line.buf~cnt(start)~ptr~cast[CharsPtr], end - start);
+    }
+
+    //==========================================================================
+    // Index
+
+    // A localization (`localization ar new_name: old_name;`) gets two entries: one for its name, which refers to the
+    // target in the localization's language, and one for its target, which refers to it by its primary name.
+    def EntryKind: {
+        def IDENTIFIER: 0;
+        def DEFINITION: 1;
+        def LOCALIZATION_NAME: 2;
+        def LOCALIZATION_TARGET: 3;
+    };
+
+    // A user-typed identifier, a definition, or a part of a localization, with the position and length (in
+    // characters) of its name.
+    class IndexEntry {
+        def kind: Int;
+        def line: Int;
+        def column: Int;
+        def length: Int;
+        def node: ptr[Node];
+    }
+
+    class FileIndex {
+        def entries: Array[IndexEntry];
+    }
+
+    def fileIndexes: Map[String, SrdRef[FileIndex]];
+
+    func getFileIndex(path: ref[String]): ref[FileIndex] {
+        var index: ArchInt = fileIndexes.findPos(path);
+        if index != -1 return fileIndexes.valAt(index).obj;
+        var fileIndex: SrdRef[FileIndex] = SrdRef[FileIndex].construct();
+        fileIndexes.set(path, fileIndex);
+        return fileIndex.obj;
+    }
+
+    func addEntry(path: ref[String], kind: Int, line: Int, column: Int, length: Int, node: ref[Node]) {
+        def entry: IndexEntry;
+        entry.kind = kind;
+        entry.line = line;
+        entry.column = column;
+        entry.length = length;
+        entry.node = node~ptr;
+        getFileIndex(path).entries.add(entry);
+    }
+
+    // Finds the position of a definition's name, which comes after the location of the definition itself (e.g. after
+    // `def` or `func`).
+    func findDefinitionNamePosition(definition: ref[Definition], location: ref[SourceLocationInfo]): Int {
+        var name: String = definition.name.value;
+        var line: String = getSourceLine(location.filename, location.line);
+        var pos: ArchInt = findWord(line, name, charIndexToByteOffset(line.buf, location.column - 1));
+        if pos == -1 pos = findWord(line, name, 0);
+        if pos == -1 return location.column;
+        return countChars(line.buf, pos) + 1;
+    }
+
+    // Modules, plain blocks (e.g. enums), and types can be merged into. Modules are blocks too.
+    func isMergeTarget(subject: ref[Node]): Bool {
+        if subject~ptr == 0 return false;
+        return isDerivedFrom[subject, Scope] || isDerivedFrom[subject, Spp.Ast.UserType];
+    }
+
+    // Indexes the name and the target of a localization in a user file. They're kept as text properties rather than
+    // identifier nodes, so their positions are found in the source line, after the language.
+    func indexLocalization(localization: ref[Localization]) {
+        def location: SourceLocationInfo;
+        if !findOwnLocation(localization, location) || !isUserFile(location.filename) return;
+        var line: String = getSourceLine(location.filename, location.line);
+        var langPos: ArchInt = findWord(
+            line, localization.lang.value, charIndexToByteOffset(line.buf, location.column - 1)
+        );
+        if langPos == -1 return;
+        def name: ref[String](localization.name.value);
+        var namePos: ArchInt = findWord(line, name, langPos + localization.lang.value.getLength());
+        if namePos == -1 return;
+        def target: ref[String](localization.target.value);
+        var targetPos: ArchInt = findWord(line, target, namePos + name.getLength());
+        addEntry(
+            location.filename, EntryKind.LOCALIZATION_NAME, location.line, countChars(line.buf, namePos) + 1,
+            countChars(name.buf, name.getLength()), localization
+        );
+        if targetPos == -1 return;
+        addEntry(
+            location.filename, EntryKind.LOCALIZATION_TARGET, location.line, countChars(line.buf, targetPos) + 1,
+            countChars(target.buf, target.getLength()), localization
+        );
+    }
+
+    func indexTree(node: ref[Node]) {
+        if node~ptr == 0 return;
+        if isDerivedFrom[node, Definition] {
+            def definition: ref[Definition](castRef[node, Definition]);
+            def location: SourceLocationInfo;
+            // Definitions the compiler adds, like the `this` of a class body, have no location of their own.
+            if findOwnLocation(node, location) && isUserFile(location.filename) {
+                var name: String = definition.name.value;
+                addEntry(
+                    location.filename, EntryKind.DEFINITION, location.line,
+                    findDefinitionNamePosition(definition, location), countChars(name.buf, name.getLength()), node
+                );
+            } else if !isMergeTarget(definition.subject) {
+                // Library definitions are skipped, except for blocks and types, which user code can merge into.
+                return;
+            }
+        } else if isDerivedFrom[node, Localization] {
+            indexLocalization(castRef[node, Localization]);
+            return;
+        } else if isDerivedFrom[node, Identifier] {
+            // Only identifiers typed by the user are indexed. Identifiers generated by macros have more than one
+            // location record.
+            var locations: Array[SourceLocationInfo] = node.getSourceLocations();
+            if locations.getLength() == 1 && isUserFile(locations(0).filename) {
+                def value: ref[String](castRef[node, Identifier].value.value);
+                addEntry(
+                    locations(0).filename, EntryKind.IDENTIFIER, locations(0).line, locations(0).column,
+                    countChars(value.buf, value.getLength()), node
+                );
+            }
+            return;
+        }
+        def container: ref[Containing[Node]](getInterface[node, Containing[Node]]);
+        if container~ptr == 0 return;
+        def i: Int;
+        for i = 0, i < container.getElementCount()~cast[Int], ++i {
+            def child: ref[Node](container.getElement(i));
+            // Only owned children are visited, since containers can also refer to nodes owned elsewhere.
+            if child~ptr != 0 && child.owner~ptr == node~ptr indexTree(child);
+        }
+    }
+
+    // Finds the entry at the given position (line and column starting from 1). Identifiers win over definitions.
+    func findEntryAt(path: ref[String], line: Int, column: Int, result: ref[IndexEntry]): Bool {
+        var index: ArchInt = fileIndexes.findPos(path);
+        if index == -1 return false;
+        def entries: ref[Array[IndexEntry]](fileIndexes.valAt(index).entries);
+        var found: Bool = false;
+        def i: ArchInt;
+        for i = 0, i < entries.getLength(), ++i {
+            def entry: ref[IndexEntry](entries(i));
+            if entry.line == line && entry.column <= column && column <= entry.column + entry.length {
+                if !found || entry.kind == EntryKind.IDENTIFIER {
+                    result = entry;
+                    found = true;
+                }
+            }
+        }
+        return found;
+    }
+
+    // Finds the last entry that starts before the given position, which is used as the scope for completion.
+    func findEntryBefore(path: ref[String], line: Int, column: Int, result: ref[IndexEntry]): Bool {
+        var index: ArchInt = fileIndexes.findPos(path);
+        if index == -1 return false;
+        def entries: ref[Array[IndexEntry]](fileIndexes.valAt(index).entries);
+        var found: Bool = false;
+        def i: ArchInt;
+        for i = 0, i < entries.getLength(), ++i {
+            def entry: ref[IndexEntry](entries(i));
+            if entry.line < line || (entry.line == line && entry.column < column) {
+                if !found || entry.line > result.line || (entry.line == result.line && entry.column > result.column) {
+                    result = entry;
+                    found = true;
+                }
+            }
+        }
+        return found;
+    }
+
+    //==========================================================================
+    // Loading
+
+    // Type and function bodies are preprocessed lazily when they're built, which never happens here, so the bodies of
+    // user types and functions are preprocessed explicitly to get the members their preprocess statements generate.
+    func preprocessUserBodies(node: ref[Node]) {
+        def container: ref[Containing[Node]](getInterface[node, Containing[Node]]);
+        if container~ptr == 0 return;
+        def i: Int;
+        for i = 0, i < container.getElementCount()~cast[Int], ++i {
+            def child: ref[Node](container.getElement(i));
+            if child~ptr == 0 || child.owner~ptr != node~ptr || !isDerivedFrom[child, Definition] continue;
+            def subject: ref[Node](castRef[child, Definition].subject);
+            if subject~ptr == 0 continue;
+            if isDerivedFrom[subject, Spp.Ast.Module] {
+                preprocessUserBodies(subject);
+                continue;
+            }
+            if !isUserFile(findPath(child)) continue;
+            if isDerivedFrom[subject, Spp.Ast.UserType] {
+                def userType: ref[Spp.Ast.UserType](castRef[subject, Spp.Ast.UserType]);
+                Spp.astMgr.preprocessTypeBody(userType);
+                if userType.body~ptr != 0 preprocessUserBodies(userType.body);
+            } else if isDerivedFrom[subject, Spp.Ast.Function] {
+                Spp.astMgr.preprocessFunctionBody(castRef[subject, Spp.Ast.Function]);
+            }
+        }
+    }
+
+    // Collects the functions and modules defined in user files, including the ones in modules and classes, for checking.
+    // A module is checked for its module level statements, which never run since user modules aren't initialized.
+    // Templates are skipped since they can only be built through their instances.
+    func collectUserCode(node: ref[Node], result: ref[Array[ref[Node]]]) {
+        def container: ref[Containing[Node]](getInterface[node, Containing[Node]]);
+        if container~ptr == 0 return;
+        def i: Int;
+        for i = 0, i < container.getElementCount()~cast[Int], ++i {
+            def child: ref[Node](container.getElement(i));
+            if child~ptr == 0 || child.owner~ptr != node~ptr || !isDerivedFrom[child, Definition] continue;
+            def subject: ref[Node](castRef[child, Definition].subject);
+            if subject~ptr == 0 continue;
+            if isDerivedFrom[subject, Spp.Ast.Module] {
+                if isUserFile(findPath(child)) result.add(subject);
+                collectUserCode(subject, result);
+                continue;
+            }
+            if !isUserFile(findPath(child)) continue;
+            if isDerivedFrom[subject, Spp.Ast.UserType] {
+                def body: ref[Node](castRef[subject, Spp.Ast.UserType].body);
+                if body~ptr != 0 collectUserCode(body, result);
+            } else if isDerivedFrom[subject, Spp.Ast.Function] {
+                result.add(subject);
+            }
+        }
+    }
+
+    // Builds the user code, without running it, to get the errors that preprocessing alone doesn't detect: the user
+    // functions and modules, and the root statements that the root execution filter stopped from running.
+    func checkUserCode() {
+        def elements: Array[ref[Node]];
+        collectUserCode(rootScope~cnt, elements);
+        def i: ArchInt;
+        for i = 0, i < skippedRootStatements.getLength(), ++i elements.add(skippedRootStatements(i));
+        if elements.getLength() > 0 Spp.buildMgr.checkElements(elements);
+    }
+
+    func loadProject(): Bool {
+        rootScope = AlususLsp~ast.owner.owner~ptr;
+        Core.addNoticeListener(collectNotice~ptr);
+        if !Fs.exists(entryFile.buf) {
+            log(String.format("Entry file not found: %s", entryFile.buf).buf);
+            return false;
+        }
+        Core.importFile(entryFile.buf);
+        preprocessUserBodies(rootScope~cnt);
+        checkUserCode();
+        indexTree(rootScope~cnt);
+        return true;
+    }
+
+    // Returns the imported source files that aren't user files, which the server preloads into future workers.
+    func getLibraryFiles(): Json {
+        var result: Json = Json.makeArray();
+        var files: Array[String] = Core.getImportedFiles();
+        def i: ArchInt;
+        for i = 0, i < files.getLength(), ++i {
+            if !isUserFile(files(i)) && isSourceFile(files(i)) result.add(Json.makeString(files(i).buf));
+        }
+        return result;
+    }
+
+    //==========================================================================
+    // JSON Helpers
+
+    func makePosition(line: Int, character: Int): Json {
+        var result: Json = Json.makeObject();
+        result.set("line", Json.makeInt(line));
+        result.set("character", Json.makeInt(character));
+        return result;
+    }
+
+    // Makes a range from a line and column (starting from 1) and a length in characters.
+    func makeRange(line: Int, column: Int, length: Int): Json {
+        var result: Json = Json.makeObject();
+        result.set("start", makePosition(line - 1, column - 1));
+        result.set("end", makePosition(line - 1, column - 1 + length));
+        return result;
+    }
+
+    func makeLocation(path: ref[String], line: Int, column: Int, length: Int): Json {
+        var result: Json = Json.makeObject();
+        result.set("uri", Json.makeString(pathToUri(path).buf));
+        result.set("range", makeRange(line, column, length));
+        return result;
+    }
+
+    //==========================================================================
+    // Diagnostics
+
+    // Builds the diagnostics of the collected notices, as an array of publishDiagnostics params. Each notice is shown
+    // at its innermost location that's in a user file, so that errors raised inside library code show up where the
+    // user code triggered them. Errors with no user location are shown at the top of the entry file.
+    func buildDiagnostics(): Json {
+        def byFile: Map[String, Json];
+        def i: ArchInt;
+        for i = 0, i < collectedNotices.getLength(), ++i {
+            def notice: ref[CollectedNotice](collectedNotices(i).obj);
+            def path: String;
+            var line: Int = 1;
+            var column: Int = 1;
+            var length: Int = 1;
+            var message: String = notice.description;
+            def j: ArchInt;
+            for j = notice.locations.getLength() - 1, j >= 0, --j {
+                if isUserFile(notice.locations(j).filename) {
+                    path = notice.locations(j).filename;
+                    line = notice.locations(j).line;
+                    column = notice.locations(j).column;
+                    var lineText: String = getSourceLine(path, line);
+                    length = getTokenLength(lineText, column);
+                    break;
+                }
+            }
+            if path.getLength() == 0 {
+                if notice.severity > 1 continue;
+                path = entryFile;
+                if notice.locations.getLength() > 0 {
+                    def last: ref[SourceLocationInfo](notice.locations(notice.locations.getLength() - 1));
+                    message = String.format("%s (%s:%i:%i)", message.buf, last.filename.buf, last.line, last.column);
+                }
+            }
+            var diagnostic: Json = Json.makeObject();
+            diagnostic.set("range", makeRange(line, column, length));
+            var severity: Int = 3;
+            if notice.severity <= 1 severity = 1 else if notice.severity <= 3 severity = 2;
+            diagnostic.set("severity", Json.makeInt(severity));
+            diagnostic.set("code", Json.makeString(notice.code.buf));
+            diagnostic.set("source", Json.makeString("alusus"));
+            diagnostic.set("message", Json.makeString(message.buf));
+            var fileIndex: ArchInt = byFile.findPos(path);
+            if fileIndex == -1 {
+                byFile.set(path, Json.makeArray());
+                fileIndex = byFile.findPos(path);
+            }
+            byFile.valAt(fileIndex).add(diagnostic);
+        }
+        var result: Json = Json.makeArray();
+        for i = 0, i < byFile.getLength(), ++i {
+            var params: Json = Json.makeObject();
+            params.set("uri", Json.makeString(pathToUri(byFile.keyAt(i)).buf));
+            params.set("diagnostics", byFile.valAt(i));
+            result.add(params);
+        }
+        return result;
+    }
+
+    //==========================================================================
+    // Resolving References
+
+    func computeType(expression: ref[Node]): ref[Node] {
+        def result: ref[Node];
+        result~no_deref = nullRef[Node];
+        var isValue: Bool = false;
+        if !Spp.astMgr.computeResultType(expression, result~no_deref, isValue) return nullRef[Node];
+        return result;
+    }
+
+    // Returns whether a node is a reference to a type, e.g. `Int`, `Srl.String` or `Array[Int]`.
+    func isTypeReference(node: ref[Node]): Bool {
+        if node~ptr == 0 return false;
+        if isDerivedFrom[node, Identifier] || isDerivedFrom[node, LinkOperator] return true;
+        if isDerivedFrom[node, ParamPass] {
+            return castRef[node, ParamPass].type.value == BracketType.SQUARE.value;
+        }
+        return false;
+    }
+
+    // Returns the type reference of a variable definition. Before the code is built, `def x: T` holds the type
+    // reference itself as its subject, while `var x: T` holds a Variable.
+    func getVariableTypeRef(definition: ref[Definition]): ref[Node] {
+        def subject: ref[Node](definition.subject);
+        if subject~ptr == 0 return nullRef[Node];
+        if isDerivedFrom[subject, Spp.Ast.Variable] return castRef[subject, Spp.Ast.Variable].typeRef;
+        if isTypeReference(subject) return subject;
+        return nullRef[Node];
+    }
+
+    func isVariableDefinition(definition: ref[Definition]): Bool {
+        def subject: ref[Node](definition.subject);
+        if subject~ptr == 0 return false;
+        return isDerivedFrom[subject, Spp.Ast.Variable] || isTypeReference(subject);
+    }
+
+    // Returns the type of a variable definition, from its explicit type.
+    func getDefinitionType(definition: ref[Definition]): ref[Node] {
+        def typeRef: ref[Node](getVariableTypeRef(definition));
+        if typeRef~ptr == 0 return nullRef[Node];
+        return castRef[Spp.astMgr.traceType(typeRef), Node];
+    }
+
+    // Returns the body that holds the members of the given module, block, or type, after preprocessing it. References
+    // are followed to their content type.
+    func getMembersScope(target: ref[Node]): ref[Node] {
+        if target~ptr == 0 return nullRef[Node];
+        if !isDerivedFrom[target, Spp.Ast.Type] {
+            if isDerivedFrom[target, Scope] return target;
+            return nullRef[Node];
+        }
+        def type: ref[Spp.Ast.Type](Spp.astMgr.tryGetDeepReferenceContentType(castRef[target, Spp.Ast.Type]));
+        if type~ptr == 0 || !isDerivedFrom[type, Spp.Ast.UserType] return nullRef[Node];
+        def userType: ref[Spp.Ast.UserType](castRef[type, Spp.Ast.UserType]);
+        Spp.astMgr.preprocessTypeBody(userType);
+        return userType.body;
+    }
+
+    // Finds the members of a module, block, or type that match the given reference, including the members of the
+    // type's `@injection` definitions.
+    func findMembers(target: ref[Node], reference: ref[Node], depth: Int): Array[ref[Node]] {
+        def result: Array[ref[Node]];
+        def scope: ref[Node](getMembersScope(target));
+        if scope~ptr == 0 return result;
+        result = Spp.astMgr.findElements(
+            reference, scope, Spp.SeekerFlags.SKIP_OWNERS | Spp.SeekerFlags.SKIP_USES
+        );
+        if result.getLength() > 0 || depth > 4 || !isDerivedFrom[target, Spp.Ast.Type] return result;
+        def container: ref[Containing[Node]](getInterface[scope, Containing[Node]]);
+        def i: Int;
+        for i = 0, i < container.getElementCount()~cast[Int], ++i {
+            def child: ref[Node](container.getElement(i));
+            if child~ptr == 0 || !isDerivedFrom[child, Definition] || !Spp.astMgr.isInjection(child) continue;
+            def injectedType: ref[Node](getDefinitionType(castRef[child, Definition]));
+            result = findMembers(injectedType, reference, depth + 1);
+            if result.getLength() > 0 return result;
+        }
+        return result;
+    }
+
+    // Returns the members of the first operand of a link (`a.b`) that the second operand refers to. Members are
+    // filtered by how they're accessed: only object members through objects (`str.replace`), and only the other
+    // members through types (`String.replace`). If that leaves nothing, e.g. for an alias of a member function, the
+    // members are returned unfiltered.
+    func resolveLink(link: ref[LinkOperator]): Array[ref[Node]] {
+        var found: Array[ref[Node]] = removeDuplicates(Spp.astMgr.findElements(link, link.owner, 0));
+        var access: Int = MemberAccess.OBJECT;
+        if found.getLength() == 0 {
+            def type: ref[Node](computeType(link.first));
+            found = findMembers(type, link.second, 0);
+        } else {
+            var firsts: Array[ref[Node]] = Spp.astMgr.findElements(link.first, link.owner, 0);
+            if firsts.getLength() == 0 return found;
+            access = getMemberAccess(firsts(0));
+        }
+        if access == MemberAccess.ALL return found;
+        def filtered: Array[ref[Node]];
+        def i: ArchInt;
+        for i = 0, i < found.getLength(), ++i {
+            def definition: ref[Definition](getOwningDefinition(found(i)));
+            if definition~ptr == 0 || isObjectMember(definition) == (access == MemberAccess.OBJECT) {
+                filtered.add(found(i));
+            }
+        }
+        if filtered.getLength() == 0 return found;
+        return filtered;
+    }
+
+    // Returns the given elements without repetitions, which the seeker can return when it reaches an element through
+    // more than one path.
+    func removeDuplicates(elements: ref[Array[ref[Node]]]): Array[ref[Node]] {
+        def result: Array[ref[Node]];
+        def i: ArchInt;
+        for i = 0, i < elements.getLength(), ++i {
+            var isDuplicate: Bool = false;
+            def j: ArchInt;
+            for j = 0, j < result.getLength() && !isDuplicate, ++j {
+                isDuplicate = result(j)~ptr == elements(i)~ptr;
+            }
+            if !isDuplicate result.add(elements(i));
+        }
+        return result;
+    }
+
+    // Returns the elements an identifier refers to. For the second operand of a link (`a.b`), that's the members of
+    // the first operand.
+    func resolveIdentifier(identifier: ref[Node]): Array[ref[Node]] {
+        def owner: ref[Node](identifier.owner);
+        if owner~ptr != 0 && isDerivedFrom[owner, LinkOperator] {
+            def link: ref[LinkOperator](castRef[owner, LinkOperator]);
+            if link.second~ptr == identifier~ptr return resolveLink(link);
+        }
+        return removeDuplicates(Spp.astMgr.findElements(identifier, owner, 0));
+    }
+
+    // Returns the definition that owns a found element, or a null reference (e.g. for function arguments).
+    func getOwningDefinition(element: ref[Node]): ref[Definition] {
+        if element~ptr == 0 return nullRef[Definition];
+        if isDerivedFrom[element, Definition] return castRef[element, Definition];
+        if element.owner~ptr != 0 && isDerivedFrom[element.owner, Definition] return castRef[element.owner, Definition];
+        return nullRef[Definition];
+    }
+
+    // Follows an alias definition to the definition of the element it refers to, the way the compiler resolves it: its
+    // reference is looked up from the alias's definition. Other definitions, and aliases that can't be resolved, are
+    // returned as they are.
+    func resolveAlias(definition: ref[Definition]): ref[Definition] {
+        def result: ref[Definition](definition);
+        def depth: Int;
+        // The seeker already follows aliases to aliases, so the loop is only a guard against unexpected results.
+        for depth = 0, depth < 8 && result~ptr != 0, ++depth {
+            def subject: ref[Node](result.subject);
+            if subject~ptr == 0 || !isDerivedFrom[subject, Core.Ast.Alias] return result;
+            def reference: ref[Node](getInterface[subject, MapContaining[Node]].getElement(0));
+            if reference~ptr == 0 return result;
+            var targets: Array[ref[Node]] = Spp.astMgr.findElements(reference, result, 0);
+            if targets.getLength() == 0 return result;
+            def target: ref[Definition](getOwningDefinition(targets(0)));
+            if target~ptr == 0 || target~ptr == result~ptr return result;
+            result~no_deref = target;
+        }
+        return result;
+    }
+
+    // Returns the name of a function argument, if the element is one.
+    func getArgName(element: ref[Node]): String {
+        def owner: ref[Node](element.owner);
+        if owner~ptr == 0 || !isDerivedFrom[owner, Core.Ast.Map] return String();
+        def map: ref[MapContaining[Node]](getInterface[owner, MapContaining[Node]]);
+        def i: Int;
+        for i = 0, i < map.getElementCount()~cast[Int], ++i {
+            if map.getElement(i)~ptr == element~ptr return map.getElementKey(i);
+        }
+        return String();
+    }
+
+    //==========================================================================
+    // Languages
+
+    // A definition can have localized names besides its primary name, each tagged with a language. When the user
+    // refers to an element by one of its names, the language of that name is used for the names of related elements,
+    // like the types in a function's signature or the members of a class. An empty language means the primary names.
+
+    // Finds the language of a name of the definition that owns the given element. Returns false if the definition has
+    // no localizations, or the name isn't one of its names (e.g. an alias's name), since the language is unknown then.
+    func detectLang(element: ref[Node], name: ref[String], lang: ref[String]): Bool {
+        def definition: ref[Definition](getOwningDefinition(element));
+        if definition~ptr == 0 return false;
+        var localizations: Array[NameLocalization] = definition.getNameLocalizations();
+        if localizations.getLength() == 0 return false;
+        def i: ArchInt;
+        for i = 0, i < localizations.getLength(), ++i {
+            if localizations(i).name == name.buf {
+                lang = localizations(i).lang;
+                return true;
+            }
+        }
+        if definition.name.value == name.buf {
+            lang = String();
+            return true;
+        }
+        return false;
+    }
+
+    // Returns whether a type reference's operand is a built-in wrapper, like `ref` in `ref[String]`, whose language
+    // is taken from the wrapped type rather than from the wrapper.
+    func isWrapperTypeOperand(operand: ref[Node]): Bool {
+        if operand~ptr == 0 || !isDerivedFrom[operand, Identifier] return false;
+        var targets: Array[ref[Node]] = resolveIdentifier(operand);
+        if targets.getLength() == 0 return false;
+        def definition: ref[Definition](getOwningDefinition(targets(0)));
+        if definition~ptr == 0 return false;
+        def name: ref[String](definition.name.value);
+        return name == "ref" || name == "temp_ref" || name == "ptr" || name == "lptr" || name == "array";
+    }
+
+    // An alias has no language of its own, so it takes the language of the name it's an alias of, e.g. English for
+    // `def P: alias Point` if `Point` has localizations.
+    func detectAliasLang(definition: ref[Definition], lang: ref[String], depth: Int): Bool {
+        def subject: ref[Node](definition.subject);
+        if depth > 4 || subject~ptr == 0 || !isDerivedFrom[subject, Core.Ast.Alias] return false;
+        return detectTypeRefLangAt(getInterface[subject, MapContaining[Node]].getElement(0), lang, depth + 1);
+    }
+
+    // Finds the language of a type reference from the name of the type it refers to, e.g. `مـصفوفة` in
+    // `مـصفوفة[صـحيح]` or in `سند[مـصفوفة[صـحيح]]`.
+    func detectTypeRefLang(typeRef: ref[Node], lang: ref[String]): Bool {
+        return detectTypeRefLangAt(typeRef, lang, 0);
+    }
+
+    func detectTypeRefLangAt(typeRef: ref[Node], lang: ref[String], depth: Int): Bool {
+        def node: ref[Node](typeRef);
+        while node~ptr != 0 {
+            if isDerivedFrom[node, ParamPass] {
+                def paramPass: ref[ParamPass](castRef[node, ParamPass]);
+                def param: ref[Node](paramPass.param);
+                if param~ptr != 0 && !isDerivedFrom[param, List] && isWrapperTypeOperand(paramPass.operand) {
+                    node~no_deref = param;
+                } else {
+                    node~no_deref = paramPass.operand;
+                }
+            } else if isDerivedFrom[node, LinkOperator] {
+                node~no_deref = castRef[node, LinkOperator].second;
+            } else {
+                break;
+            }
+        }
+        if node~ptr == 0 || !isDerivedFrom[node, Identifier] return false;
+        def identifier: ref[Identifier](castRef[node, Identifier]);
+        var targets: Array[ref[Node]] = resolveIdentifier(identifier);
+        if targets.getLength() == 0 return false;
+        def definition: ref[Definition](getNamedDefinition(identifier, targets(0)));
+        if definition~ptr == 0 return false;
+        return detectLang(definition, identifier.value.value, lang) || detectAliasLang(definition, lang, depth);
+    }
+
+    // Returns whether a name is the primary name or one of the localized names of a definition.
+    func hasName(definition: ref[Definition], name: ref[String]): Bool {
+        if definition.name.value == name.buf return true;
+        var localizations: Array[NameLocalization] = definition.getNameLocalizations();
+        def i: ArchInt;
+        for i = 0, i < localizations.getLength(), ++i {
+            if localizations(i).name == name.buf return true;
+        }
+        return false;
+    }
+
+    // Finds a definition by one of its names among the definitions of a scope.
+    func findScopeDefinitionNamed(name: ref[String], scope: ref[Node]): ref[Definition] {
+        def container: ref[Containing[Node]](getInterface[scope, Containing[Node]]);
+        if container~ptr == 0 return nullRef[Definition];
+        def i: Int;
+        for i = 0, i < container.getElementCount()~cast[Int], ++i {
+            def child: ref[Node](container.getElement(i));
+            if child~ptr == 0 || !isDerivedFrom[child, Definition] continue;
+            if hasName(castRef[child, Definition], name) return castRef[child, Definition];
+        }
+        return nullRef[Definition];
+    }
+
+    // Finds a definition by one of its names among the definitions of a scope, and, if `searchOwners` is set, of the
+    // scopes enclosing it, from the closest, including the modules they bring in with `use`. Unlike the seeker, this
+    // doesn't follow aliases, so it finds the alias definition for an alias's name.
+    func findDefinitionNamed(name: ref[String], start: ref[Node], searchOwners: Bool): ref[Definition] {
+        def node: ref[Node](start);
+        while node~ptr != 0 {
+            if isDerivedFrom[node, Scope] {
+                def found: ref[Definition](findScopeDefinitionNamed(name, node));
+                if found~ptr != 0 return found;
+                if !searchOwners break;
+                def container: ref[Containing[Node]](getInterface[node, Containing[Node]]);
+                def i: Int;
+                for i = 0, i < container.getElementCount()~cast[Int], ++i {
+                    def child: ref[Node](container.getElement(i));
+                    if child~ptr == 0 || !isDerivedFrom[child, Bridge] continue;
+                    def target: ref[Node](castRef[child, Bridge].target);
+                    if target~ptr == 0 continue;
+                    var modules: Array[ref[Node]] = Spp.astMgr.findElements(target, node, 0);
+                    def j: ArchInt;
+                    for j = 0, j < modules.getLength(), ++j {
+                        found~no_deref = findScopeDefinitionNamed(name, modules(j));
+                        if found~ptr != 0 return found;
+                    }
+                }
+            }
+            if !searchOwners break;
+            node~no_deref = node.owner;
+        }
+        return nullRef[Definition];
+    }
+
+    // Finds the definition an identifier names directly. For the second operand of a link (`a.b`), it's looked up
+    // among the members of the first operand.
+    func findNamedDefinition(identifier: ref[Identifier]): ref[Definition] {
+        def name: ref[String](identifier.value.value);
+        def owner: ref[Node](identifier.owner);
+        if owner~ptr != 0 && isDerivedFrom[owner, LinkOperator] {
+            def link: ref[LinkOperator](castRef[owner, LinkOperator]);
+            if link.second~ptr == identifier~ptr {
+                var firsts: Array[ref[Node]] = Spp.astMgr.findElements(link.first, link.owner, 0);
+                if firsts.getLength() == 0 return nullRef[Definition];
+                def scope: ref[Node](getMembersScope(getExposedTarget(firsts(0))));
+                if scope~ptr == 0 return nullRef[Definition];
+                return findDefinitionNamed(name, scope, false);
+            }
+        }
+        return findDefinitionNamed(name, owner, true);
+    }
+
+    // Returns the definition an identifier refers to by its name, given the element the identifier resolves to. If the
+    // element's definition doesn't have the identifier's name, the identifier refers to it through an alias, since the
+    // seeker follows aliases to their targets, so the alias is returned instead.
+    func getNamedDefinition(identifier: ref[Identifier], element: ref[Node]): ref[Definition] {
+        def definition: ref[Definition](getOwningDefinition(element));
+        if definition~ptr != 0 && hasName(definition, identifier.value.value) return definition;
+        def named: ref[Definition](findNamedDefinition(identifier));
+        if named~ptr != 0 return named;
+        return definition;
+    }
+
+    // Finds the language for the members of an element that's referred to by the given name, where `named` is the
+    // definition with that name, if found. Variables and arguments take the language of their type's name, since
+    // their own names aren't localized.
+    func detectMembersLang(element: ref[Node], named: ref[Definition], name: ref[String], lang: ref[String]): Bool {
+        def definition: ref[Definition](named);
+        if definition~ptr == 0 definition~no_deref = getOwningDefinition(element);
+        if definition~ptr != 0 {
+            if detectLang(definition, name, lang) return true;
+            if detectAliasLang(definition, lang, 0) return true;
+            if !isVariableDefinition(definition) return false;
+            return detectTypeRefLang(getVariableTypeRef(definition), lang);
+        }
+        if getArgName(element).getLength() > 0 return detectTypeRefLang(element, lang);
+        return false;
+    }
+
+    // Returns the name of a definition in the given language, or its primary name if it has none in that language.
+    // A definition can have more than one name in a language, in which case the first one is used.
+    func getLocalizedName(definition: ref[Definition], lang: ref[String]): String {
+        if lang.getLength() > 0 {
+            var localizations: Array[NameLocalization] = definition.getNameLocalizations(lang.buf);
+            if localizations.getLength() > 0 return localizations(0).name;
+        }
+        return definition.name.value;
+    }
+
+    // Renders an expression, e.g. a type reference, with the names of the elements it refers to, and the keywords
+    // and punctuation, in the given language. Returns false if the expression has nodes that can't be rendered.
+    func renderExpression(node: ref[Node], lang: ref[String], result: ref[String]): Bool {
+        if node~ptr == 0 return false;
+        if isDerivedFrom[node, Identifier] {
+            def identifier: ref[Identifier](castRef[node, Identifier]);
+            def name: ref[String](identifier.value.value);
+            var targets: Array[ref[Node]] = resolveIdentifier(identifier);
+            if targets.getLength() > 0 {
+                def definition: ref[Definition](getNamedDefinition(identifier, targets(0)));
+                if definition~ptr != 0 {
+                    result += getLocalizedName(definition, lang).buf;
+                    return true;
+                }
+            }
+            // Unresolved names include keywords used as identifiers, like `any`.
+            result += translateKeyword(name.buf, lang).buf;
+            return true;
+        }
+        if isDerivedFrom[node, IntegerLiteral] {
+            result += castRef[node, IntegerLiteral].value.value.buf;
+            return true;
+        }
+        if isDerivedFrom[node, FloatLiteral] {
+            result += castRef[node, FloatLiteral].value.value.buf;
+            return true;
+        }
+        if isDerivedFrom[node, StringLiteral] {
+            result += "\"";
+            result += castRef[node, StringLiteral].value.value.buf;
+            result += "\"";
+            return true;
+        }
+        if isDerivedFrom[node, Spp.Ast.ThisTypeRef] {
+            result += translateKeyword("this_type", lang).buf;
+            return true;
+        }
+        if isDerivedFrom[node, LinkOperator] {
+            def link: ref[LinkOperator](castRef[node, LinkOperator]);
+            if !renderExpression(link.first, lang, result) return false;
+            result += link.type.value.buf;
+            return renderExpression(link.second, lang, result);
+        }
+        if isDerivedFrom[node, ParamPass] {
+            def paramPass: ref[ParamPass](castRef[node, ParamPass]);
+            if !renderExpression(paramPass.operand, lang, result) return false;
+            var isSquare: Bool = paramPass.type.value == BracketType.SQUARE.value;
+            if isSquare result += "[" else result += "(";
+            def param: ref[Node](paramPass.param);
+            if param~ptr != 0 {
+                if isDerivedFrom[param, List] {
+                    def list: ref[Containing[Node]](getInterface[param, Containing[Node]]);
+                    def i: Int;
+                    for i = 0, i < list.getElementCount()~cast[Int], ++i {
+                        if i > 0 result += translateKeyword(",", lang) + " ";
+                        if !renderExpression(list.getElement(i), lang, result) return false;
+                    }
+                } else if !renderExpression(param, lang, result) {
+                    return false;
+                }
+            }
+            if isSquare result += "]" else result += ")";
+            return true;
+        }
+        if isDerivedFrom[node, Spp.Ast.ArgPack] {
+            result += "...";
+            def argType: ref[Node](castRef[node, Spp.Ast.ArgPack].argType);
+            if argType~ptr == 0 return true;
+            return renderExpression(argType, lang, result);
+        }
+        return false;
+    }
+
+    // Returns the keyword of a template variable's type, e.g. `type` in `[T: type]`.
+    func getTemplateVarKeyword(varDef: ref[Spp.Ast.TemplateVarDef]): CharsPtr {
+        var type: Int = varDef.type.value;
+        if type == Spp.Ast.TemplateVarType.STRING.value return "string";
+        if type == Spp.Ast.TemplateVarType.INTEGER.value return "integer";
+        if type == Spp.Ast.TemplateVarType.MODULE.value return "module";
+        if type == Spp.Ast.TemplateVarType.FUNCTION.value return "function";
+        if type == Spp.Ast.TemplateVarType.AST.value return "ast";
+        if type == Spp.Ast.TemplateVarType.AST_REF.value return "ast_ref";
+        return "type";
+    }
+
+    func isIdentifierName(name: ref[String]): Bool {
+        return name.getLength() > 0 && isIdentifierByte(name(0));
+    }
+
+    // Renders a function's argument list and return type, e.g. `(a: Int, b: Int): Int`.
+    func renderFunctionType(type: ref[Spp.Ast.FunctionType], lang: ref[String], result: ref[String]): Bool {
+        result += "(";
+        if type.argTypes~ptr != 0 {
+            def args: ref[MapContaining[Node]](getInterface[type.argTypes, MapContaining[Node]]);
+            var count: Int = 0;
+            def i: Int;
+            for i = 0, i < args.getElementCount()~cast[Int], ++i {
+                var argName: String = args.getElementKey(i);
+                // The `this` argument of a member function is written before its name, not in its argument list.
+                if argName == "this" continue;
+                if count > 0 result += translateKeyword(",", lang) + " ";
+                ++count;
+                result += argName.buf;
+                result += ": ";
+                if !renderExpression(args.getElement(i), lang, result) return false;
+            }
+        }
+        result += ")";
+        if type.retType~ptr != 0 {
+            result += ": ";
+            if !renderExpression(type.retType, lang, result) return false;
+        }
+        return true;
+    }
+
+    // Renders the declaration of a definition from its AST, with the given name, and with the keywords and the names
+    // it refers to in the given language, e.g. `عملية هذا.أضف(item: صـحيح)` or `صنف مـصفوفة [T: صنف]`. Returns false
+    // for definitions that can't be rendered.
+    func renderDeclaration(definition: ref[Definition], name: ref[String], lang: ref[String], result: ref[String]): Bool {
+        def subject: ref[Node](definition.subject);
+        if subject~ptr == 0 return false;
+        if isVariableDefinition(definition) {
+            def typeRef: ref[Node](getVariableTypeRef(definition));
+            if typeRef~ptr == 0 return false;
+            if isObjectMember(definition) || !isClassMember(definition) result = String()
+            else result = String("@") + translateKeyword("shared", lang).buf + " ";
+            result += translateKeyword("def", lang) + " " + name.buf + ": ";
+            return renderExpression(typeRef, lang, result);
+        }
+        if isDerivedFrom[subject, Spp.Ast.Function] {
+            def type: ref[Spp.Ast.FunctionType](castRef[subject, Spp.Ast.Function].type);
+            if type~ptr == 0 return false;
+            if type.member.value {
+                result = translateKeyword("handler", lang) + " " + translateKeyword("this", lang).buf;
+                if startsWith(name, "~") {
+                    // Operations like `~init` are written with their keyword.
+                    var operation: String = name.slice(1, name.getLength() - 1);
+                    result += "~";
+                    result += translateKeyword(operation.buf, lang).buf;
+                } else if isIdentifierName(name) {
+                    result += ".";
+                    result += name.buf;
+                } else {
+                    return false;
+                }
+            } else {
+                if !isIdentifierName(name) return false;
+                result = translateKeyword("func", lang) + " " + name.buf;
+            }
+            return renderFunctionType(type, lang, result);
+        }
+        if isDerivedFrom[subject, Spp.Ast.Template] {
+            def template: ref[Spp.Ast.Template](castRef[subject, Spp.Ast.Template]);
+            def body: ref[Node](template.body);
+            if body~ptr == 0 return false;
+            if isDerivedFrom[body, Spp.Ast.UserType] result = translateKeyword("class", lang)
+            else if isDerivedFrom[body, Spp.Ast.Function] result = translateKeyword("func", lang)
+            else if isDerivedFrom[body, Spp.Ast.Module] result = translateKeyword("module", lang)
+            else return false;
+            result += " ";
+            result += name.buf;
+            result += " [";
+            def varDefs: ref[Containing[Node]](getInterface[template.varDefs, Containing[Node]]);
+            def i: Int;
+            for i = 0, varDefs~ptr != 0 && i < varDefs.getElementCount()~cast[Int], ++i {
+                def varDef: ref[Node](varDefs.getElement(i));
+                if varDef~ptr == 0 || !isDerivedFrom[varDef, Spp.Ast.TemplateVarDef] return false;
+                def templateVar: ref[Spp.Ast.TemplateVarDef](castRef[varDef, Spp.Ast.TemplateVarDef]);
+                if i > 0 result += translateKeyword(",", lang) + " ";
+                result += templateVar.name.value.buf;
+                result += ": ";
+                result += translateKeyword(getTemplateVarKeyword(templateVar), lang).buf;
+                if templateVar.defaultVal~ptr != 0 {
+                    result += " = ";
+                    if !renderExpression(templateVar.defaultVal, lang, result) return false;
+                }
+            }
+            result += "]";
+            return true;
+        }
+        if isDerivedFrom[subject, Spp.Ast.UserType] {
+            result = translateKeyword("class", lang) + " " + name.buf;
+            return true;
+        }
+        if isDerivedFrom[subject, Spp.Ast.Module] {
+            result = translateKeyword("module", lang) + " " + name.buf;
+            return true;
+        }
+        if isDerivedFrom[subject, Spp.Ast.Macro] {
+            result = translateKeyword("macro", lang) + " " + name.buf;
+            return true;
+        }
+        if isDerivedFrom[subject, Core.Ast.Alias] {
+            def reference: ref[Node](getInterface[subject, MapContaining[Node]].getElement(0));
+            result = translateKeyword("def", lang) + " " + name.buf + ": " + translateKeyword("alias", lang).buf + " ";
+            return renderExpression(reference, lang, result);
+        }
+        if isDerivedFrom[subject, Scope] {
+            result = translateKeyword("def", lang) + " " + name.buf;
+            return true;
+        }
+        // A value, like an enum member's.
+        result = translateKeyword("def", lang) + " " + name.buf + ": ";
+        return renderExpression(subject, lang, result);
+    }
+
+    //==========================================================================
+    // Describing Elements
+
+    func getKindName(definition: ref[Definition]): CharsPtr {
+        def subject: ref[Node](definition.subject);
+        if subject~ptr == 0 return "definition";
+        if isVariableDefinition(definition) return "variable";
+        if isDerivedFrom[subject, Spp.Ast.Module] return "module";
+        if isDerivedFrom[subject, Spp.Ast.UserType] return "class";
+        if isDerivedFrom[subject, Spp.Ast.Function] return "function";
+        if isDerivedFrom[subject, Spp.Ast.Macro] return "macro";
+        if isDerivedFrom[subject, Spp.Ast.Template] return "template";
+        if isDerivedFrom[subject, Core.Ast.Alias] return "alias";
+        if isDerivedFrom[subject, Spp.Ast.Type] return "type";
+        if isDerivedFrom[subject, Scope] return "block";
+        return "definition";
+    }
+
+    // Returns whether a definition is a member of a class, rather than of a module or a function.
+    func isClassMember(definition: ref[Definition]): Bool {
+        def node: ref[Node](definition.owner);
+        while node~ptr != 0 && !isDerivedFrom[node, Definition] {
+            if isDerivedFrom[node, Spp.Ast.UserType] return true;
+            if isDerivedFrom[node, Spp.Ast.Module] || isDerivedFrom[node, Spp.Ast.Function] return false;
+            node~no_deref = node.owner;
+        }
+        return false;
+    }
+
+    // LSP CompletionItemKind values.
+    func getCompletionKind(definition: ref[Definition]): Int {
+        def subject: ref[Node](definition.subject);
+        var isMember: Bool = isClassMember(definition);
+        if subject~ptr == 0 return 6;
+        if isVariableDefinition(definition) { if isMember return 5 else return 6; }
+        if isDerivedFrom[subject, Spp.Ast.Module] return 9;
+        if isDerivedFrom[subject, Spp.Ast.UserType] return 7;
+        if isDerivedFrom[subject, Spp.Ast.Function] { if isMember return 2 else return 3; }
+        if isDerivedFrom[subject, Spp.Ast.Macro] return 15;
+        if isDerivedFrom[subject, Spp.Ast.Template] return 7;
+        if isDerivedFrom[subject, Core.Ast.Alias] return 18;
+        if isDerivedFrom[subject, Scope] return 9;
+        return 21;
+    }
+
+    // LSP SymbolKind values.
+    func getSymbolKind(definition: ref[Definition]): Int {
+        def subject: ref[Node](definition.subject);
+        var isMember: Bool = isClassMember(definition);
+        if subject~ptr == 0 return 13;
+        if isVariableDefinition(definition) { if isMember return 8 else return 13; }
+        if isDerivedFrom[subject, Spp.Ast.Module] return 2;
+        if isDerivedFrom[subject, Spp.Ast.UserType] return 5;
+        if isDerivedFrom[subject, Spp.Ast.Function] { if isMember return 6 else return 12; }
+        if isDerivedFrom[subject, Spp.Ast.Macro] return 12;
+        if isDerivedFrom[subject, Spp.Ast.Template] return 5;
+        if isDerivedFrom[subject, Scope] return 3;
+        return 14;
+    }
+
+    // Returns the qualified name of a definition, made of the names of its owners in the given language.
+    func getQualifiedName(definition: ref[Definition], lang: ref[String]): String {
+        var result: String = getLocalizedName(definition, lang);
+        def node: ref[Node](definition.owner);
+        while node~ptr != 0 {
+            if isDerivedFrom[node, Definition] {
+                result = getLocalizedName(castRef[node, Definition], lang) + "." + result.buf;
+            }
+            node~no_deref = node.owner;
+        }
+        return result;
+    }
+
+    // Returns whether the given text, which comes before a definition on its line, has only modifiers and keywords.
+    func isDeclarationPrefix(prefix: ref[String]): Bool {
+        var words: Array[String] = prefix.trim().split(" ");
+        def i: ArchInt;
+        for i = 0, i < words.getLength(), ++i {
+            def word: ref[String](words(i));
+            if word.getLength() == 0 || word(0) == '@' continue;
+            def keyword: String;
+            def lang: String;
+            if !findKeyword(word, keyword, lang) return false;
+        }
+        return true;
+    }
+
+    // Returns the source text that declares the element, trimmed, or an empty string if it's generated. Generated
+    // definitions take the location of the code that generated them (e.g. a preprocess statement), so a line is only
+    // used if it has the definition's name.
+    //
+    // An element generated from a template or a macro has a location record for each level of generation, from the
+    // outermost (e.g. the code that instantiated the template) to the innermost (e.g. its position in the template
+    // body). The innermost record that has the definition's name is used, which is the template body for template
+    // instance members, and the macro call for definitions whose names are given to a macro.
+    func getDeclarationText(element: ref[Node]): String {
+        var records: Array[SourceLocationInfo] = element.getSourceLocations();
+        if records.getLength() == 0 {
+            def location: SourceLocationInfo;
+            if !findOwnLocation(element, location) return String();
+            records.add(location);
+        }
+        def line: String;
+        def column: Int;
+        if isDerivedFrom[element, Definition] {
+            var name: String = castRef[element, Definition].name.value;
+            var found: Bool = false;
+            def i: ArchInt;
+            for i = records.getLength() - 1, i >= 0 && !found, --i {
+                line = getSourceLine(records(i).filename, records(i).line);
+                column = records(i).column;
+                found = findWord(line, name, 0) != -1;
+            }
+            if !found return String();
+        } else {
+            def last: ref[SourceLocationInfo](records(records.getLength() - 1));
+            line = getSourceLine(last.filename, last.line);
+            column = last.column;
+        }
+        // A definition starts at the record's column, unless only modifiers and keywords (e.g. `@shared` or the
+        // `handler` of `handler this.x`) come before it. That drops other code on the same line, e.g. the
+        // `insertAst(ast {` before a definition in a preprocess statement. An argument's column is at its type, so an
+        // argument is described by its whole line.
+        if isDerivedFrom[element, Definition] {
+            var start: ArchInt = charIndexToByteOffset(line.buf, column - 1);
+            var prefix: String = line.slice(0, start);
+            if !isDeclarationPrefix(prefix) line = line.slice(start, line.getLength() - start);
+        }
+        var text: String = line.trim();
+        // Drop the body, if it starts on the same line, and anything after the end of the statement.
+        var bodyStart: ArchInt = text.find('{');
+        if bodyStart > 0 text = text.slice(0, bodyStart).trim();
+        var end: ArchInt = text.find(';');
+        if end > 0 text = text.slice(0, end).trim();
+        end = text.find("؛");
+        if end > 0 text = text.slice(0, end).trim();
+        return text;
+    }
+
+    // Returns the declaration of a definition in the given language. The source line declares the definition in its
+    // primary language, so for other languages, the declaration is made from the AST, with the keywords and names in
+    // that language. If it can't be, the source declaration is used, with the name and the keywords replaced.
+    func getLocalizedDeclaration(definition: ref[Definition], lang: ref[String]): String {
+        if lang.getLength() == 0 return getDeclarationText(definition);
+        var name: String = getLocalizedName(definition, lang);
+        if name == definition.name.value.buf return getDeclarationText(definition);
+        def declaration: String;
+        if renderDeclaration(definition, name, lang, declaration) return declaration;
+        var source: String = getDeclarationText(definition);
+        var pos: ArchInt = findWord(source, definition.name.value, 0);
+        if pos == -1 return String();
+        var end: ArchInt = pos + definition.name.value.getLength();
+        source = source.slice(0, pos) + name.buf + source.slice(end, source.getLength() - end).buf;
+        return translateKeywords(source, lang);
+    }
+
+    // Lists the names of a definition other than the one shown, e.g. "`add`, `أضف` (ar)".
+    func describeOtherNames(definition: ref[Definition], shownName: ref[String]): String {
+        def result: String;
+        if !(definition.name.value == shownName.buf) {
+            result = String.format("`%s`", definition.name.value.buf);
+        }
+        var localizations: Array[NameLocalization] = definition.getNameLocalizations();
+        def i: ArchInt;
+        for i = 0, i < localizations.getLength(), ++i {
+            if localizations(i).name == shownName.buf continue;
+            if result.getLength() > 0 result += ", ";
+            result += String.format("`%s` (%s)", localizations(i).name.buf, localizations(i).lang.buf).buf;
+        }
+        return result;
+    }
+
+    // Describes an element, using the names of the given language.
+    func describeElement(element: ref[Node], lang: ref[String]): String {
+        def definition: ref[Definition](getOwningDefinition(element));
+        def declaration: String;
+        def summary: String;
+        if definition~ptr != 0 {
+            // An alias is described by the element it refers to.
+            def target: ref[Definition](resolveAlias(definition));
+            declaration = getLocalizedDeclaration(target, lang);
+            summary = String.format("%s `%s`", getKindName(target), getQualifiedName(target, lang).buf);
+            if target~ptr != definition~ptr {
+                summary = String.format("alias `%s` of %s", getQualifiedName(definition, lang).buf, summary.buf);
+            }
+            var otherNames: String = describeOtherNames(target, getLocalizedName(target, lang));
+            if otherNames.getLength() > 0 summary += String.format("\n\nOther names: %s", otherNames.buf).buf;
+        } else {
+            var argName: String = getArgName(element);
+            if argName.getLength() == 0 return String();
+            declaration = getDeclarationText(element);
+            summary = String.format("argument `%s`", argName.buf);
+        }
+        if declaration.getLength() == 0 return summary;
+        return String("```alusus\n") + declaration.buf + "\n```\n" + summary.buf;
+    }
+
+    // Returns the location of an element's name, used for go-to-definition. A definition generated from a template or
+    // a macro has a record for each level of generation, and the innermost one is where it's written, e.g. in the
+    // template's body for the members of a template instance.
+    func getElementLocation(element: ref[Node]): Json {
+        def definition: ref[Definition](getOwningDefinition(element));
+        def location: SourceLocationInfo;
+        if definition~ptr != 0 {
+            var records: Array[SourceLocationInfo] = definition.getSourceLocations();
+            if records.getLength() > 0 {
+                location = records(records.getLength() - 1);
+            } else if !findLocation(definition, location) {
+                return Json();
+            }
+            if location.filename.getLength() == 0 return Json();
+            var name: String = definition.name.value;
+            return makeLocation(
+                location.filename, location.line, findDefinitionNamePosition(definition, location),
+                countChars(name.buf, name.getLength())
+            );
+        }
+        if !findLocation(element, location) || location.filename.getLength() == 0 return Json();
+        return makeLocation(location.filename, location.line, location.column, 0);
+    }
+
+    //==========================================================================
+    // Queries
+
+    // Returns the definitions a localization applies to: the ones in its own scope whose primary name is its target.
+    func resolveLocalization(localization: ref[Localization]): Array[ref[Node]] {
+        def result: Array[ref[Node]];
+        if localization.owner~ptr == 0 return result;
+        def target: ref[String](localization.target.value);
+        var identifier: SrdRef[Identifier] = Identifier.create(target.buf);
+        var found: Array[ref[Node]] = Spp.astMgr.findElements(
+            identifier.obj, localization.owner, Spp.SeekerFlags.SKIP_OWNERS | Spp.SeekerFlags.SKIP_USES
+        );
+        def i: ArchInt;
+        for i = 0, i < found.getLength(), ++i {
+            def definition: ref[Definition](getOwningDefinition(found(i)));
+            if definition~ptr != 0 && definition.name.value == target.buf result.add(found(i));
+        }
+        return result;
+    }
+
+    // Finds the elements referred to at an LSP position, and the language of the name each one is referred to by.
+    func findTargetsAt(params: ref[Json], targets: ref[Array[ref[Node]]], langs: ref[Array[String]]): Bool {
+        var path: String = uriToPath(params("textDocument")("uri")~cast[String]);
+        def position: ref[Json](params("position"));
+        if position.isMissing() return false;
+        var line: Int = position("line")~cast[Int] + 1;
+        var column: Int = position("character")~cast[Int] + 1;
+        def entry: IndexEntry;
+        if !findEntryAt(path, line, column, entry) return false;
+        def lang: String;
+        def i: ArchInt;
+        if entry.kind == EntryKind.DEFINITION {
+            targets.add(entry.node~cnt);
+            langs.add(lang);
+        } else if entry.kind == EntryKind.IDENTIFIER {
+            def identifier: ref[Identifier](castRef[entry.node~cnt, Identifier]);
+            targets = resolveIdentifier(identifier);
+            for i = 0, i < targets.getLength(), ++i {
+                def named: ref[Definition](getNamedDefinition(identifier, targets(i)));
+                if named~ptr == 0 || !detectLang(named, identifier.value.value, lang) lang = String();
+                langs.add(lang);
+            }
+        } else {
+            def localization: ref[Localization](castRef[entry.node~cnt, Localization]);
+            targets = resolveLocalization(localization);
+            if entry.kind == EntryKind.LOCALIZATION_NAME lang = localization.lang.value;
+            for i = 0, i < targets.getLength(), ++i langs.add(lang);
+        }
+        return targets.getLength() > 0;
+    }
+
+    func handleHover(params: ref[Json]): Json {
+        def targets: Array[ref[Node]];
+        def langs: Array[String];
+        if !findTargetsAt(params, targets, langs) return Json.makeNull();
+        def text: String;
+        def i: ArchInt;
+        for i = 0, i < targets.getLength() && i < 5, ++i {
+            var description: String = describeElement(targets(i), langs(i));
+            if description.getLength() == 0 continue;
+            if text.getLength() > 0 text += "\n\n---\n\n";
+            text += description.buf;
+        }
+        if targets.getLength() > 5 text += String.format("\n\n(+%i more)", (targets.getLength() - 5)~cast[Int]).buf;
+        if text.getLength() == 0 return Json.makeNull();
+        var contents: Json = Json.makeObject();
+        contents.set("kind", Json.makeString("markdown"));
+        contents.set("value", Json.makeString(text.buf));
+        var result: Json = Json.makeObject();
+        result.set("contents", contents);
+        return result;
+    }
+
+    func handleDefinition(params: ref[Json]): Json {
+        def targets: Array[ref[Node]];
+        def langs: Array[String];
+        if !findTargetsAt(params, targets, langs) return Json.makeNull();
+        var result: Json = Json.makeArray();
+        def i: ArchInt;
+        for i = 0, i < targets.getLength(), ++i {
+            var location: Json = getElementLocation(targets(i));
+            if !location.isMissing() result.add(location);
+        }
+        return result;
+    }
+
+    //==========================================================================
+    // Completion
+
+    // Returns whether a definition is accessed through objects rather than through its type: a variable that isn't
+    // `@shared`, or a member function (a handler).
+    func isObjectMember(definition: ref[Definition]): Bool {
+        def subject: ref[Node](definition.subject);
+        if subject~ptr == 0 return false;
+        if isVariableDefinition(definition) {
+            def shared: ref[SrdRef[Node]](definition.getMetadata("shared"));
+            return shared~ptr == 0 || shared.isNull();
+        }
+        if isDerivedFrom[subject, Spp.Ast.Function] {
+            def type: ref[Spp.Ast.FunctionType](castRef[subject, Spp.Ast.Function].type);
+            return type~ptr != 0 && type.member.value;
+        }
+        return false;
+    }
+
+    // How members are accessed: through a module or a block, which gives all of them, through a type, which gives
+    // the members that aren't object members, or through an object, which gives the object members.
+    def MemberAccess: {
+        def ALL: 0;
+        def TYPE: 1;
+        def OBJECT: 2;
+    };
+
+    // Returns how the members of an element are accessed: variables and arguments give the members of objects,
+    // types give their shared members, and modules and blocks give all their members.
+    func getMemberAccess(element: ref[Node]): Int {
+        def definition: ref[Definition](getOwningDefinition(element));
+        if (definition~ptr != 0 && isVariableDefinition(definition)) || getArgName(element).getLength() > 0 {
+            return MemberAccess.OBJECT;
+        }
+        def target: ref[Node](getExposedTarget(element));
+        if target~ptr != 0 && isDerivedFrom[target, Spp.Ast.Type] return MemberAccess.TYPE;
+        return MemberAccess.ALL;
+    }
+
+    class CompletionCollector {
+        // A JSON array, set by the user of the collector.
+        def items: Json;
+        def names: Map[String, Bool];
+        def prefix: String;
+        // The language of the names to offer, if known. Only names in that language are offered, or primary names for
+        // the empty language. When it isn't known, all the names of each definition are offered.
+        def lang: String;
+        def isLangKnown: Bool;
+        def access: Int;
+
+        handler this~init() {
+            this.isLangKnown = false;
+            this.access = MemberAccess.ALL;
+        }
+
+        handler this.add(definition: ref[Definition], isMember: Bool) {
+            if this.access != MemberAccess.ALL {
+                var isObject: Bool = isObjectMember(resolveAlias(definition));
+                if isObject != (this.access == MemberAccess.OBJECT) return;
+            }
+            if !this.isLangKnown {
+                this.addName(definition, definition.name.value, String());
+                var localizations: Array[NameLocalization] = definition.getNameLocalizations();
+                def i: ArchInt;
+                for i = 0, i < localizations.getLength(), ++i {
+                    this.addName(definition, localizations(i).name, localizations(i).lang);
+                }
+                return;
+            }
+            if this.lang.getLength() == 0 {
+                this.addName(definition, definition.name.value, this.lang);
+                return;
+            }
+            var localizations: Array[NameLocalization] = definition.getNameLocalizations(this.lang.buf);
+            def i: ArchInt;
+            for i = 0, i < localizations.getLength(), ++i {
+                this.addName(definition, localizations(i).name, this.lang);
+            }
+        }
+
+        // Adds a name of a definition, with the definition's declaration in the name's language.
+        handler this.addName(definition: ref[Definition], name: ref[String], nameLang: ref[String]) {
+            if name.getLength() == 0 || !isIdentifierByte(name(0)) || name == "this" return;
+            if this.prefix.getLength() > 0 && !startsWith(name, this.prefix.buf) return;
+            if this.names.findPos(name) != -1 return;
+            this.names.set(name, true);
+            var item: Json = Json.makeObject();
+            item.set("label", Json.makeString(name.buf));
+            // An alias takes the kind and declaration of the element it refers to.
+            def target: ref[Definition](resolveAlias(definition));
+            item.set("kind", Json.makeInt(getCompletionKind(target)));
+            if this.items.getLength() < 300 {
+                var declaration: String = getLocalizedDeclaration(target, nameLang);
+                if declaration.getLength() > 0 item.set("detail", Json.makeString(declaration.buf));
+            }
+            this.items.add(item);
+        }
+
+        // Adds the definitions of a scope's body, and, for types, the members of its `@injection` definitions.
+        handler this.addScopeDefinitions(scope: ref[Node], isMember: Bool, depth: Int) {
+            def container: ref[Containing[Node]](getInterface[scope, Containing[Node]]);
+            if container~ptr == 0 return;
+            def i: Int;
+            for i = 0, i < container.getElementCount()~cast[Int], ++i {
+                def child: ref[Node](container.getElement(i));
+                if child~ptr == 0 || !isDerivedFrom[child, Definition] continue;
+                this.add(castRef[child, Definition], isMember);
+                if isMember && depth < 4 && Spp.astMgr.isInjection(child) {
+                    def injectedScope: ref[Node](getMembersScope(getDefinitionType(castRef[child, Definition])));
+                    if injectedScope~ptr != 0 this.addScopeDefinitions(injectedScope, true, depth + 1);
+                }
+            }
+        }
+
+        handler this.addArgs(fn: ref[Spp.Ast.Function]) {
+            if fn.type~ptr == 0 || fn.type.argTypes~ptr == 0 return;
+            def args: ref[MapContaining[Node]](getInterface[fn.type.argTypes, MapContaining[Node]]);
+            def i: Int;
+            for i = 0, i < args.getElementCount()~cast[Int], ++i {
+                var name: String = args.getElementKey(i);
+                if name.getLength() == 0 || !isIdentifierByte(name(0)) || name == "this" continue;
+                if this.prefix.getLength() > 0 && !startsWith(name, this.prefix.buf) continue;
+                if this.names.findPos(name) != -1 continue;
+                this.names.set(name, true);
+                var item: Json = Json.makeObject();
+                item.set("label", Json.makeString(name.buf));
+                item.set("kind", Json.makeInt(6));
+                this.items.add(item);
+            }
+        }
+
+        // Adds everything visible from the given node: the definitions of every enclosing scope, function arguments,
+        // and the contents of the modules brought in with `use`.
+        handler this.addVisible(anchor: ref[Node]) {
+            def node: ref[Node](anchor);
+            while node~ptr != 0 {
+                if isDerivedFrom[node, Spp.Ast.Function] {
+                    this.addArgs(castRef[node, Spp.Ast.Function]);
+                } else if isDerivedFrom[node, Scope] {
+                    this.addScopeDefinitions(node, false, 0);
+                    this.addBridges(node);
+                }
+                node~no_deref = node.owner;
+            }
+        }
+
+        handler this.addBridges(scope: ref[Node]) {
+            def container: ref[Containing[Node]](getInterface[scope, Containing[Node]]);
+            def i: Int;
+            for i = 0, i < container.getElementCount()~cast[Int], ++i {
+                def child: ref[Node](container.getElement(i));
+                if child~ptr == 0 || !isDerivedFrom[child, Bridge] continue;
+                def target: ref[Node](castRef[child, Bridge].target);
+                if target~ptr == 0 continue;
+                var modules: Array[ref[Node]] = Spp.astMgr.findElements(target, scope, 0);
+                def j: ArchInt;
+                for j = 0, j < modules.getLength(), ++j {
+                    if isDerivedFrom[modules(j), Scope] this.addScopeDefinitions(modules(j), false, 0);
+                }
+            }
+        }
+    }
+
+    // Splits the end of a line into the qualifiers before the last dot and the partial name being typed, e.g.
+    // `x = a.b.ce` gives `a`, `b` and `ce`.
+    func parseCompletionPrefix(linePrefix: ref[String], qualifiers: ref[Array[String]], partial: ref[String]) {
+        var start: ArchInt = linePrefix.getLength();
+        while start > 0 && (isIdentifierByte(linePrefix(start - 1)) || linePrefix(start - 1) == '.') { --start }
+        var chain: String = linePrefix.slice(start, linePrefix.getLength() - start);
+        var parts: Array[String] = chain.split(".");
+        if parts.getLength() == 0 return;
+        partial = parts(parts.getLength() - 1);
+        def i: ArchInt;
+        for i = 0, i < parts.getLength() - 1, ++i qualifiers.add(parts(i));
+    }
+
+    // Returns the modules, types, or variables' types that a name refers to, from the given scope node.
+    func findNamed(scope: ref[Node], name: ref[String], isMember: Bool): Array[ref[Node]] {
+        var identifier: SrdRef[Identifier] = Identifier.create(name.buf);
+        if isMember return findMembers(scope, identifier.obj, 0);
+        return Spp.astMgr.findElements(identifier.obj, scope, 0);
+    }
+
+    // Returns the scope whose members a found element exposes: a module, a block, a type, or a variable's type.
+    func getExposedTarget(element: ref[Node]): ref[Node] {
+        if element~ptr == 0 return nullRef[Node];
+        def definition: ref[Definition](getOwningDefinition(element));
+        if definition~ptr != 0 && isVariableDefinition(definition) return getDefinitionType(definition);
+        if isDerivedFrom[element, Scope] || isDerivedFrom[element, Spp.Ast.Type] return element;
+        // A function argument, whose element is its type reference.
+        if getArgName(element).getLength() > 0 return castRef[Spp.astMgr.traceType(element), Node];
+        return nullRef[Node];
+    }
+
+    func handleCompletion(params: ref[Json]): Json {
+        var path: String = uriToPath(params("textDocument")("uri")~cast[String]);
+        def position: ref[Json](params("position"));
+        var line: Int = position("line")~cast[Int] + 1;
+        var column: Int = position("character")~cast[Int] + 1;
+        var linePrefix: String = params("linePrefix");
+
+        def qualifiers: Array[String];
+        def collector: CompletionCollector;
+        collector.items = Json.makeArray();
+        parseCompletionPrefix(linePrefix, qualifiers, collector.prefix);
+
+        def anchor: ref[Node](rootScope~cnt);
+        def entry: IndexEntry;
+        if findEntryBefore(path, line, column, entry) anchor~no_deref = entry.node~cnt;
+
+        if qualifiers.getLength() == 0 {
+            collector.addVisible(anchor);
+        } else {
+            // The last qualifier is looked up both with the seeker, which follows aliases, and by its name, which finds
+            // the definition the name belongs to, for telling the name's language.
+            // A `this` in another language (e.g. `هذا`) is looked up as `this`, and gives its language to the members.
+            def keyword: String;
+            def keywordLang: String;
+            var isThis: Bool = findKeyword(qualifiers(0), keyword, keywordLang) && keyword == "this";
+            if isThis qualifiers.set(0, keyword);
+            var candidates: Array[ref[Node]] = findNamed(anchor, qualifiers(0), false);
+            def named: ref[Definition](findDefinitionNamed(qualifiers(0), anchor, true));
+            def i: ArchInt;
+            for i = 1, i < qualifiers.getLength() && candidates.getLength() > 0, ++i {
+                def target: ref[Node](getExposedTarget(candidates(0)));
+                if target~ptr == 0 {
+                    candidates.clear();
+                    break;
+                }
+                candidates = findNamed(target, qualifiers(i), true);
+                def scope: ref[Node](getMembersScope(target));
+                if scope~ptr == 0 named~no_deref = nullRef[Definition]
+                else named~no_deref = findDefinitionNamed(qualifiers(i), scope, false);
+            }
+            if candidates.getLength() > 0 {
+                def last: ref[Node](candidates(0));
+                // Members are offered in the language of the last qualifier's name. For `this`, it's the language of
+                // the keyword, since the type of `this` has no name.
+                def lastName: ref[String](qualifiers(qualifiers.getLength() - 1));
+                collector.isLangKnown = detectMembersLang(last, named, lastName, collector.lang);
+                if isThis && qualifiers.getLength() == 1 {
+                    collector.lang = keywordLang;
+                    collector.isLangKnown = true;
+                }
+                def target: ref[Node](getExposedTarget(last));
+                collector.access = getMemberAccess(last);
+                def scope: ref[Node](getMembersScope(target));
+                if scope~ptr != 0 collector.addScopeDefinitions(scope, collector.access == MemberAccess.OBJECT, 0);
+            }
+        }
+
+        return collector.items;
+    }
+
+    //==========================================================================
+    // Document Symbols
+
+    // Returns whether a definition belongs in the outline: it must not be inside a function body.
+    func isOutlineDefinition(definition: ref[Node]): Bool {
+        def node: ref[Node](definition.owner);
+        while node~ptr != 0 {
+            if isDerivedFrom[node, Spp.Ast.Function] || isDerivedFrom[node, Spp.Ast.Macro] return false;
+            node~no_deref = node.owner;
+        }
+        return true;
+    }
+
+    func handleDocumentSymbol(params: ref[Json]): Json {
+        var path: String = uriToPath(params("textDocument")("uri")~cast[String]);
+        var result: Json = Json.makeArray();
+        var index: ArchInt = fileIndexes.findPos(path);
+        if index == -1 return result;
+        def entries: ref[Array[IndexEntry]](fileIndexes.valAt(index).entries);
+        // Adding a value to a JSON array copies it, so the tree is assembled after all the symbols are made: a
+        // symbol's children are added to it before it's added to its own parent.
+        def symbols: Array[Json];
+        def parentIndexes: Array[ArchInt];
+        def childIndexes: Array[Array[ArchInt]];
+        // Indexes into `symbols` by the address of their definitions, to nest each symbol under its owner's.
+        def indexesByNode: Map[ArchInt, ArchInt];
+        def i: ArchInt;
+        for i = 0, i < entries.getLength(), ++i {
+            def entry: ref[IndexEntry](entries(i));
+            if entry.kind != EntryKind.DEFINITION || !isOutlineDefinition(entry.node~cnt) continue;
+            def definition: ref[Definition](castRef[entry.node~cnt, Definition]);
+            def parent: ref[Node](definition.owner);
+            var parentIndex: ArchInt = -1;
+            while parent~ptr != 0 && parentIndex == -1 {
+                if isDerivedFrom[parent, Definition] {
+                    var found: ArchInt = indexesByNode.findPos(parent~ptr~cast[ArchInt]);
+                    if found != -1 parentIndex = indexesByNode.valAt(found);
+                }
+                parent~no_deref = parent.owner;
+            }
+            var symbol: Json = Json.makeObject();
+            symbol.set("name", Json.makeString(definition.name.value.buf));
+            symbol.set("kind", Json.makeInt(getSymbolKind(resolveAlias(definition))));
+            var detail: String = getDeclarationText(definition);
+            if detail.getLength() > 0 symbol.set("detail", Json.makeString(detail.buf));
+            symbol.set("range", makeRange(entry.line, entry.column, entry.length));
+            symbol.set("selectionRange", makeRange(entry.line, entry.column, entry.length));
+            symbol.set("children", Json.makeArray());
+            indexesByNode.set(entry.node~cast[ArchInt], symbols.getLength());
+            if parentIndex != -1 childIndexes(parentIndex).add(symbols.getLength());
+            symbols.add(symbol);
+            parentIndexes.add(parentIndex);
+            childIndexes.add(Array[ArchInt]());
+        }
+        // A parent always comes before its children, so going backwards completes the children first.
+        for i = symbols.getLength() - 1, i >= 0, --i {
+            def j: ArchInt;
+            for j = 0, j < childIndexes(i).getLength(), ++j {
+                symbols(i)("children").add(symbols(childIndexes(i)(j)));
+            }
+        }
+        for i = 0, i < symbols.getLength(), ++i {
+            if parentIndexes(i) == -1 result.add(symbols(i));
+        }
+        return result;
+    }
+}

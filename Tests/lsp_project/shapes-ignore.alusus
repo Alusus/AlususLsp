@@ -1,0 +1,25 @@
+module Shapes {
+    class Point {
+        def x: Int;
+        def y: Int;
+        handler this.sum(): Int { return this.x + this.y; }
+    }
+    undefinedInModule();
+    def P: alias Point;
+    def total: alias Point.sum;
+}
+
+@merge module Shapes {
+    localization ar نـقطة: Point;
+    @merge class Point {
+        localization ar س: x;
+        localization ar مجموع: sum;
+        @shared def count: Int;
+        func origin(): Int { return 0 }
+        localization ar العدد: count;
+        localization ar الأصل: origin;
+    }
+}
+
+class Box [T: type = Int, n: integer = 3] { def v: array[T, n]; }
+localization ar صـندوق: Box;
