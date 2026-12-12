@@ -1,7 +1,8 @@
 /**
- * @file alusus-lsp
- * Launcher of the Alusus language server. The server needs the `jitCompileThread=0` option, which the line above
- * passes. If it's started without it, it restarts itself with it.
+ * @file alusus_lsp.alusus
+ * The Alusus language server, which the editor starts. It analyzes the project without running it.
+ *
+ *     alusus-lsp [<workspace folder> [<entry file>]] [--no-preload] [--watch] [--load-timeout <seconds>]
  *
  * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
  *
@@ -11,15 +12,58 @@
  */
 //==============================================================================
 
-import "Apm";
-Apm.importPackage("Alusus/Json@0.3");
-Apm.importPackage("Alusus/Posix@0.1");
+import "Srl/String";
+import "Srl/Array";
+import "LanguageServer";
 
-import "Sources/Transport";
-import "Sources/Common";
-import "Sources/Keywords";
-import "Sources/Analysis";
-import "Sources/Worker";
-import "Sources/Server";
+module AlususLspScript {
+    use Srl;
 
-AlususLsp.main();
+    func getProcessArg(index: Int): CharsPtr {
+        return Process.args~cnt(index)~cast[CharsPtr];
+    }
+
+    // Returns the arguments that follow the script, skipping the compiler's own options before it.
+    func getScriptArgs(): Array[String] {
+        var result: Array[String];
+        var i: Int = 1;
+        while i < Process.argCount {
+            var arg: CharsPtr = getProcessArg(i);
+            if String.compare(arg, "--opt") == 0 || String.compare(arg, "--خيار") == 0
+            || String.compare(arg, "--log") == 0 || String.compare(arg, "--تدوين") == 0 {
+                i += 2;
+            } else if String.compare(arg, "--", 2) == 0 {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        // Skip the script itself.
+        for i = i + 1, i < Process.argCount, ++i result.add(String(getProcessArg(i)));
+        return result;
+    }
+
+    func main() {
+        var args: Array[String] = getScriptArgs();
+        var options: LanguageServer.Options;
+        for i: ArchInt = 0, i < args.getLength(), ++i {
+            if args(i) == "--no-preload" {
+                options.preload = false;
+            } else if args(i) == "--watch" {
+                options.watch = true;
+            } else if args(i) == "--load-timeout" && i + 1 < args.getLength() {
+                options.loadTimeout = String.parseInt(args(++i).buf);
+            } else if options.projectDir.getLength() == 0 {
+                options.projectDir = args(i);
+            } else if options.mainFile.getLength() == 0 {
+                options.mainFile = args(i);
+            }
+        }
+        // Doesn't return.
+        LanguageServer.start(options);
+    }
+}
+
+// Not a root variable initialized with `main()`: workers are forked inside this call, and building code in a worker
+// would run that initializer again.
+AlususLspScript.main();

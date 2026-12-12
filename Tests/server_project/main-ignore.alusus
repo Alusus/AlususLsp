@@ -1,0 +1,14 @@
+// The project that lsp_server_test.alusus serves. The test changes this file, and restores it at the end.
+
+import "Srl/Console";
+use Srl;
+
+func greet(name: CharsPtr) {
+    Console.print("Hello, %s!\n", name);
+}
+
+func unused {
+    undefinedFunction();
+}
+
+greet("world");

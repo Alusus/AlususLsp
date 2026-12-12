@@ -1,0 +1,286 @@
+import "Srl/Console";
+import "Srl/String";
+import "Srl/System";
+import "Srl/Fs";
+import "../LanguageServer";
+use Srl;
+
+// Tests the server over stdio, as an editor starts it: reloading on save, a load that crashes and one that hangs
+// (each leaves the previous worker answering), requests sent during a reload, the running worker crashing, and
+// exiting.
+//
+// Run it from the repo's root folder, where apm finds the packages in `.apm`.
+
+module LspServerTest {
+    def repoDir: String;
+    def projectDir: String;
+    def mainFile: String;
+    def mainText: String;
+    def serverPid: Int[32];
+    def inFd: Int[32];
+    def outFd: Int[32];
+    def reader: LanguageServer.Transport.Reader;
+    def nextId: Int;
+
+    func yesNo(value: Bool): CharsPtr {
+        if value return "yes";
+        return "no";
+    }
+
+    func getTime(): Int[64] {
+        return Restarter.getTime();
+    }
+
+    //==========================================================================
+    // The Server
+
+    func startServer() {
+        def toServer: array[Int[32], 2];
+        def fromServer: array[Int[32], 2];
+        Posix.pipe(toServer~ptr);
+        Posix.pipe(fromServer~ptr);
+        Posix.flush(0);
+        serverPid = Posix.fork();
+        if serverPid == 0 {
+            Posix.dup(toServer(0), Posix.STDIN);
+            Posix.dup(fromServer(1), Posix.STDOUT);
+            Posix.close(toServer(1));
+            Posix.close(fromServer(0));
+            var command: String = String.format(
+                "exec alusus --opt jitCompileThread=0 '%salusus_lsp.alusus' '%s' main-ignore.alusus --load-timeout 3 "
+                "2> '%s.server.log'",
+                repoDir.buf, projectDir.buf, projectDir.buf
+            );
+            def argv: array[CharsPtr, 4];
+            argv(0) = "sh";
+            argv(1) = "-c";
+            argv(2) = command.buf;
+            argv(3) = 0;
+            Posix.execvp("sh", argv~ptr);
+            Posix.exitNow(1);
+        }
+        Posix.close(toServer(0));
+        Posix.close(fromServer(1));
+        inFd = fromServer(0);
+        outFd = toServer(1);
+        reader.init(inFd);
+    }
+
+    // Waits up to the given number of milliseconds for the server to exit. Returns its exit code, or -1.
+    func waitForExit(timeout: Int): Int {
+        var end: Int[64] = getTime() + timeout;
+        def status: Int[32];
+        while getTime() < end {
+            if Posix.waitpid(serverPid, status~ptr, Posix.WNOHANG) == serverPid {
+                if Posix.didExit(status) return Posix.getExitCode(status);
+                return 128 + Posix.getTermSignal(status);
+            }
+            System.sleep(20000);
+        }
+        return -1;
+    }
+
+    // Counts the server's processes that are still running, by the server's log file in their command line.
+    func countServerProcesses(): Int {
+        var command: String = String.format("pgrep -fc '[a]lusus_lsp.alusus %s' > '%s.count'", projectDir.buf, projectDir.buf);
+        System.exec(command.buf);
+        var count: String = Fs.readFile((projectDir + ".count").buf);
+        Fs.remove((projectDir + ".count").buf);
+        return String.parseInt(count.buf);
+    }
+
+    //==========================================================================
+    // Messages
+
+    func sendMessage(method: CharsPtr, params: ref[Json], isRequest: Bool): Int {
+        var message: Json = Json.makeObject();
+        message.set("jsonrpc", Json.makeString("2.0"));
+        var id: Int = 0;
+        if isRequest {
+            id = ++nextId;
+            message.set("id", Json.makeInt(id));
+        }
+        message.set("method", Json.makeString(method));
+        message.set("params", params);
+        LanguageServer.Transport.send(outFd, message);
+        return id;
+    }
+
+    func request(method: CharsPtr, params: ref[Json]): Int {
+        return sendMessage(method, params, true);
+    }
+
+    func notify(method: CharsPtr, params: ref[Json]) {
+        sendMessage(method, params, false);
+    }
+
+    // Reads the next message, waiting up to the given number of milliseconds. Returns false on timeout or when the
+    // connection closes.
+    func readMessage(timeout: Int, result: ref[Json]): Bool {
+        var end: Int[64] = getTime() + timeout;
+        def body: String;
+        while !reader.next(body) {
+            var left: Int[64] = end - getTime();
+            if left <= 0 return false;
+            def fds: array[Posix.PollFd, 1];
+            fds(0).fd = inFd;
+            fds(0).events = Posix.POLLIN;
+            fds(0).revents = 0;
+            if Posix.poll(fds~ptr, 1, left~cast[Int[32]]) <= 0 return false;
+            if !reader.fill() return false;
+        }
+        result = body.buf;
+        return true;
+    }
+
+    // Waits for the response to a request. Diagnostics that arrive meanwhile are kept in `diagnostics`.
+    func waitForResponse(id: Int, result: ref[Json], diagnostics: ref[Json]): Bool {
+        while readMessage(30000, result) {
+            if result("method")~cast[String] == "textDocument/publishDiagnostics" {
+                diagnostics = result;
+                continue;
+            }
+            if result.has("id") && result("id")~cast[Int] == id && !result.has("method") return true;
+        }
+        return false;
+    }
+
+    func waitForResponse(id: Int, result: ref[Json]): Bool {
+        def diagnostics: Json;
+        return waitForResponse(id, result, diagnostics);
+    }
+
+    // Waits for the diagnostics of the main file.
+    func waitForDiagnostics(result: ref[Json]): Bool {
+        while readMessage(30000, result) {
+            if result("method")~cast[String] != "textDocument/publishDiagnostics" continue;
+            if String(result("params")("uri")~cast[String]).find("main-ignore.alusus") != -1 return true;
+        }
+        return false;
+    }
+
+    func printDiagnostics(label: CharsPtr, message: ref[Json]) {
+        if !message.isObject() {
+            Console.print("%s: none\n", label);
+            return;
+        }
+        def diagnostics: ref[Json](message("params")("diagnostics"));
+        Console.print("%s: %i", label, diagnostics.getLength()~cast[Int]);
+        def i: ArchInt;
+        for i = 0, i < diagnostics.getLength(), ++i {
+            Console.print(
+                ", line %i: %s", diagnostics(i)("range")("start")("line")~cast[Int] + 1,
+                diagnostics(i)("message")~cast[String].buf
+            );
+        }
+        Console.print("\n");
+    }
+
+    func makeDocumentParams(line: Int, character: Int): Json {
+        var document: Json = Json.makeObject();
+        document.set("uri", Json.makeString(LanguageServer.pathToUri(mainFile).buf));
+        var params: Json = Json.makeObject();
+        params.set("textDocument", document);
+        if line >= 0 params.set("position", LanguageServer.makePosition(line, character));
+        return params;
+    }
+
+    // Asks for the hover of `greet`'s definition, which is above every line the test changes, and prints the line with
+    // its signature.
+    func hover(label: CharsPtr) {
+        def message: Json;
+        def diagnostics: Json;
+        var id: Int = request("textDocument/hover", makeDocumentParams(5, 6));
+        if !waitForResponse(id, message, diagnostics) {
+            Console.print("%s: no response\n", label);
+        } else if message.has("error") {
+            Console.print("%s: error: %s\n", label, message("error")("message")~cast[String].buf);
+        } else if message("result").isNull() {
+            Console.print("%s: null\n", label);
+        } else {
+            var value: String = message("result")("contents")("value");
+            Console.print("%s: %s\n", label, value.split("\n")(1).buf);
+        }
+    }
+
+    func writeMain(text: ref[String]) {
+        Fs.createFile(mainFile.buf, text.buf, text.getLength());
+    }
+
+    func save() {
+        notify("textDocument/didSave", makeDocumentParams(-1, 0));
+    }
+
+    //==========================================================================
+    // Steps
+
+    func run {
+        repoDir = Spp.astMgr.getSourceDirectoryForElement(LspServerTest~ast);
+        repoDir = Restarter.normalizeDir(repoDir + "..", String());
+        projectDir = repoDir + "Tests/server_project/";
+        mainFile = projectDir + "main-ignore.alusus";
+        mainText = Fs.readFile(mainFile.buf);
+        Posix.signal(Posix.SIGPIPE, Posix.SIG_IGN);
+        startServer();
+
+        var params: Json = Json.makeObject();
+        params.set("rootUri", Json.makeString(LanguageServer.pathToUri(projectDir).buf));
+        params.set("capabilities", Json.makeObject());
+        def message: Json;
+        Console.print("Initialized: %s\n", yesNo(waitForResponse(request("initialize", params), message)));
+        notify("initialized", Json.makeObject());
+        if waitForDiagnostics(message) printDiagnostics("Diagnostics", message);
+        hover("Hover");
+
+        // Saving reloads. A request sent right after saving is answered by the old worker or the new one.
+        var changed: String = mainText.replace("undefinedFunction();", "undefinedFunction();\n    anotherOne();");
+        writeMain(changed);
+        save();
+        hover("Hover during the reload");
+        if waitForDiagnostics(message) printDiagnostics("Diagnostics after saving", message);
+
+        // A load whose preprocess code crashes. The previous worker keeps answering.
+        var crashing: String = mainText + "class Crash {\n    preprocess { System.exit(3); }\n}\n";
+        crashing = crashing.replace("import \"Srl/Console\";", "import \"Srl/Console\";\nimport \"Srl/System\";");
+        writeMain(crashing);
+        save();
+        if waitForDiagnostics(message) printDiagnostics("Diagnostics after a crash", message);
+        hover("Hover after a crash");
+
+        // A load whose preprocess code hangs, until the load timeout.
+        var hanging: String = mainText + "class Hang {\n    preprocess { while 1 {} }\n}\n";
+        writeMain(hanging);
+        save();
+        if waitForDiagnostics(message) printDiagnostics("Diagnostics after a hang", message);
+        hover("Hover after a hang");
+
+        // Fixing the file clears the failure.
+        writeMain(mainText);
+        save();
+        if waitForDiagnostics(message) printDiagnostics("Diagnostics after fixing", message);
+
+        // The reload command.
+        params = Json.makeObject();
+        params.set("command", Json.makeString("alusus.reload"));
+        params.set("arguments", Json.makeArray());
+        Console.print("Reload command answered: %s\n", yesNo(waitForResponse(request("workspace/executeCommand", params), message)));
+        if waitForDiagnostics(message) printDiagnostics("Diagnostics after the reload command", message);
+        hover("Hover after the reload command");
+
+        // The running worker crashes. The server reports it, and loads the project again.
+        System.exec(String.format("pkill -KILL -P %i", serverPid).buf);
+        if waitForDiagnostics(message) printDiagnostics("Diagnostics after the worker crashed", message);
+        if waitForDiagnostics(message) printDiagnostics("Diagnostics after loading again", message);
+        hover("Hover after loading again");
+
+        // The editor exits.
+        Console.print("Shutdown answered: %s\n", yesNo(waitForResponse(request("shutdown", Json.makeNull()), message)));
+        notify("exit", Json.makeNull());
+        Console.print("The server exited with code %i\n", waitForExit(15000));
+        System.sleep(200000);
+        Console.print("Server processes left: %i\n", countServerProcesses());
+        writeMain(mainText);
+    }
+}
+
+LspServerTest.run();

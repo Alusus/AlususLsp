@@ -1,0 +1,491 @@
+/**
+ * @file Sources/server.alusus
+ * The front process of the language server. It talks to the editor over stdio, keeps the text of the open documents,
+ * and forwards requests to the running worker. Restarter loads the project in a new worker on each reload, which
+ * replaces the running one once it has analyzed the project. If the load fails, the running worker keeps answering.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+@merge module LanguageServer {
+    class Options {
+        // The project's main file. A relative path is relative to `projectDir`. If empty, the first source file the
+        // editor opens is used.
+        var mainFile: String;
+        // The project's folder. If empty, the root folder the editor sends when initializing is used.
+        var projectDir: String;
+        // Folders under the project's folder that hold library code rather than the project's own, either absolute or
+        // relative to `projectDir`. The project's `.apm` folder is always treated this way.
+        var libraryExtraDirs: Array[String];
+        // Whether the libraries the project uses are loaded into the front process, so later loads start with them.
+        var preload: Bool = true;
+
+        // When to reload. Saving a source file, files changing according to the editor, and the `alusus.reload`
+        // command all reload. `watch` makes the server watch the project's files itself.
+        var restartOnSave: Bool = true;
+        var restartOnWatchedFiles: Bool = true;
+        var watch: Bool = false;
+        var watchIgnoredDirs: Array[String];
+        var watchExtraDirs: Array[String];
+        // Milliseconds to wait for more changes before reloading.
+        var debounce: Int = 200;
+
+        // Seconds loading and analyzing the project may take, and milliseconds a replaced worker is given to stop.
+        var loadTimeout: Int = 120;
+        var stopTimeout: Int = 5000;
+
+        handler this~init() {}
+        Spp.astMgr.insertCopyHandlers[];
+    }
+
+    def RELOAD_COMMAND: "alusus.reload";
+
+    var serverOptions: Options;
+    // The editor's connection. -1 once it's closed.
+    var clientInFd: Int = -1;
+    var clientOutFd: Int = -1;
+    var clientReader: Transport.Reader;
+    var documents: Map[String, String];
+    var initialized: Bool;
+    // Requests that arrived while no worker was running.
+    var queuedRequests: Array[Json];
+    // The requests forwarded to the running worker and not answered yet.
+    var pendingRequests: Array[Json];
+    // The diagnostics of the running worker, and the failure of the last load, if any.
+    var workerDiagnostics: Json;
+    var loadFailure: String;
+    var publishedUris: Array[String];
+
+    //==========================================================================
+    // Sending
+
+    func sendToClient(body: ref[String]) {
+        if clientOutFd == -1 return;
+        Transport.send(clientOutFd, body);
+    }
+
+    func sendToClient(message: ref[Json]) {
+        var body: String = message.toString();
+        sendToClient(body);
+    }
+
+    func sendResult(id: ref[Json], result: ref[Json]) {
+        sendToClient(
+            Json.makeObject().set("jsonrpc", Json.makeString("2.0")).set("id", id).set("result", result)
+        );
+    }
+
+    func sendError(id: ref[Json], code: Int, message: CharsPtr) {
+        var error: Json = Json.makeObject().set("code", Json.makeInt(code)).set("message", Json.makeString(message));
+        sendToClient(Json.makeObject().set("jsonrpc", Json.makeString("2.0")).set("id", id).set("error", error));
+    }
+
+    func sendNotification(method: CharsPtr, params: ref[Json]) {
+        sendToClient(
+            Json.makeObject()
+                .set("jsonrpc", Json.makeString("2.0"))
+                .set("method", Json.makeString(method))
+                .set("params", params)
+        );
+    }
+
+    //==========================================================================
+    // Diagnostics
+
+    func publishDiagnostics(list: ref[Json]) {
+        var newUris: Array[String];
+        var i: ArchInt;
+        for i = 0, i < list.getLength(), ++i {
+            sendNotification("textDocument/publishDiagnostics", list(i));
+            newUris.add(list(i)("uri")~cast[String]);
+        }
+        // Clear the diagnostics of the files that no longer have any.
+        for i = 0, i < publishedUris.getLength(), ++i {
+            if newUris.findPos(publishedUris(i)) != -1 continue;
+            sendNotification(
+                "textDocument/publishDiagnostics",
+                Json.makeObject().set("uri", Json.makeString(publishedUris(i).buf)).set("diagnostics", Json.makeArray())
+            );
+        }
+        publishedUris = newUris;
+    }
+
+    // Publishes the running worker's diagnostics, with the last load's failure, if any, at the top of the entry file.
+    func publishAllDiagnostics() {
+        if !initialized return;
+        var list: Json = Json.makeArray();
+        var failure: Json;
+        if loadFailure.getLength() > 0 {
+            failure = Json.makeObject()
+                .set("range", makeRange(1, 1, 0))
+                .set("severity", Json.makeInt(1))
+                .set("source", Json.makeString("alusus"))
+                .set("message", Json.makeString(loadFailure.buf));
+        }
+        var entryUri: String = pathToUri(getEntryFile());
+        var hasFailure: Bool = false;
+        if workerDiagnostics.isArray() {
+            for i: ArchInt = 0, i < workerDiagnostics.getLength(), ++i {
+                def params: ref[Json](workerDiagnostics(i));
+                if loadFailure.getLength() > 0 && params("uri")~cast[String] == entryUri.buf {
+                    // A copy, since Json values share their contents, and the worker's diagnostics are published
+                    // again later.
+                    var diagnostics: Json = Json.makeArray();
+                    def j: ArchInt;
+                    for j = 0, j < params("diagnostics").getLength(), ++j diagnostics.add(params("diagnostics")(j));
+                    diagnostics.add(failure);
+                    list.add(Json.makeObject().set("uri", params("uri")).set("diagnostics", diagnostics));
+                    hasFailure = true;
+                } else {
+                    list.add(params);
+                }
+            }
+        }
+        if loadFailure.getLength() > 0 && !hasFailure {
+            list.add(
+                Json.makeObject()
+                    .set("uri", Json.makeString(entryUri.buf))
+                    .set("diagnostics", Json.makeArray().add(failure))
+            );
+        }
+        publishDiagnostics(list);
+    }
+
+    func describeLoadFailure(reason: Int): CharsPtr {
+        if reason == Restarter.LoadFailure.CRASHED && !Fs.exists(getEntryFile().buf) {
+            return "The project's entry file wasn't found.";
+        }
+        if reason == Restarter.LoadFailure.TIMEOUT {
+            return "Loading the project timed out. Its preprocess code may have hung.";
+        }
+        if reason == Restarter.LoadFailure.APP_CRASHED {
+            return "The language server crashed, and is loading the project again.";
+        }
+        return "The language server failed to load the project. Its preprocess code may have crashed.";
+    }
+
+    //==========================================================================
+    // Workers
+
+    func forwardRequest(message: ref[Json]) {
+        var worker: SrdRef[Restarter.ManagedProcess] = Restarter.getCurrentApp();
+        if worker.isNull() || worker.stopping {
+            if getEntryFile().getLength() > 0 && Restarter.isLoading() {
+                queuedRequests.add(message);
+            } else {
+                // There's no project to answer from.
+                sendResult(message("id"), Json.makeNull());
+            }
+            return;
+        }
+        pendingRequests.add(message);
+        var body: String = message.toString();
+        if !Restarter.send(worker.obj, body) {
+            pendingRequests.remove(pendingRequests.getLength() - 1);
+            sendError(message("id"), -32603, "The language server's worker exited.");
+        }
+    }
+
+    func forwardQueuedRequests() {
+        var queued: Array[Json] = queuedRequests;
+        queuedRequests.clear();
+        for i: ArchInt = 0, i < queued.getLength(), ++i forwardRequest(queued(i));
+    }
+
+    func findPendingRequest(id: ref[String]): ArchInt {
+        for i: ArchInt = 0, i < pendingRequests.getLength(), ++i {
+            if pendingRequests(i)("id").toString() == id.buf return i;
+        }
+        return -1;
+    }
+
+    func onWorkerStarted() {
+        forwardQueuedRequests();
+    }
+
+    func onWorkerExited(reason: Int) {
+        var pending: Array[Json] = pendingRequests;
+        pendingRequests.clear();
+        if reason == Restarter.ExitReason.STOPPED && !Restarter.isStopping() {
+            // Replaced by a newer worker, which answers the requests this one didn't, before the ones queued since.
+            for i: ArchInt = 0, i < queuedRequests.getLength(), ++i pending.add(queuedRequests(i));
+            queuedRequests = pending;
+            forwardQueuedRequests();
+            return;
+        }
+        var message: CharsPtr = "The language server's worker exited.";
+        if Restarter.isStopping() message = "The language server is exiting.";
+        for i: ArchInt = 0, i < pending.getLength(), ++i {
+            sendError(pending(i)("id"), -32603, message);
+        }
+        if reason == Restarter.ExitReason.EXITED requestReload();
+    }
+
+    func onLoadStarted() {
+        loadFailure = "";
+    }
+
+    func onLoadFailed(reason: Int) {
+        // The load of a project that isn't known yet, started by watching files.
+        if getEntryFile().getLength() == 0 return;
+        loadFailure = describeLoadFailure(reason);
+        publishAllDiagnostics();
+        // Requests that were waiting for this load get answered by the running worker, if any.
+        forwardQueuedRequests();
+    }
+
+    func onWorkerData(body: ref[String]) {
+        var message: Json = body.buf;
+        if !message.isObject() return;
+        if message.has("method") {
+            var method: String = message("method");
+            if method == WORKER_READY_METHOD {
+                workerDiagnostics = message("params")("diagnostics");
+                publishAllDiagnostics();
+            }
+            return;
+        }
+        var id: String = message("id").toString();
+        var index: ArchInt = findPendingRequest(id);
+        // A request the worker got before it was replaced, which the new worker answered.
+        if index == -1 return;
+        pendingRequests.remove(index);
+        sendToClient(body);
+    }
+
+    //==========================================================================
+    // Editor Messages
+
+    // Returns the text of a line up to the given character, from the editor's copy of the document if open.
+    func getLinePrefix(uri: ref[String], line: Int, character: Int): String {
+        var text: String;
+        var index: ArchInt = documents.findPos(uri);
+        if index != -1 {
+            text = documents.valAt(index);
+        } else {
+            var path: String = uriToPath(uri);
+            if Fs.exists(path.buf) text = Fs.readFile(path.buf);
+        }
+        var lines: Array[String] = text.split("\n");
+        if line < 0 || line >= lines.getLength() return String();
+        var lineText: ref[String](lines(line));
+        return lineText.slice(0, charIndexToByteOffset(lineText.buf, character));
+    }
+
+    // Uses the project folder given in the options, or the root folder the editor sends.
+    func setProjectDir(rootUri: ref[String]) {
+        if Restarter.options.projectDir.getLength() == 0 && rootUri.getLength() > 0 {
+            var dir: String = uriToPath(rootUri);
+            Restarter.setProjectDir(dir);
+        }
+        if Restarter.options.projectDir.getLength() > 0 {
+            // Local apm packages are looked up relative to the working folder.
+            Posix.chdir(Restarter.options.projectDir.buf);
+            if getEntryFile().getLength() == 0 && serverOptions.mainFile.getLength() > 0 {
+                setEntryFile(serverOptions.mainFile);
+            }
+        }
+    }
+
+    func handleInitialize(message: ref[Json]) {
+        var rootUri: String = message("params")("rootUri");
+        setProjectDir(rootUri);
+        log(String.format(
+            "Workspace: %s, entry: %s", Restarter.options.projectDir.buf, getEntryFile().buf
+        ).buf);
+
+        var sync: Json = Json.makeObject()
+            .set("openClose", Json.makeBool(true))
+            // Full document sync. Only the text before the cursor is used, for completion.
+            .set("change", Json.makeInt(1))
+            .set("save", Json.makeBool(true));
+        var capabilities: Json = Json.makeObject()
+            .set("textDocumentSync", sync)
+            .set("hoverProvider", Json.makeBool(true))
+            .set("definitionProvider", Json.makeBool(true))
+            .set("documentSymbolProvider", Json.makeBool(true))
+            .set("completionProvider", Json.makeObject().set(
+                "triggerCharacters", Json.makeArray().add(Json.makeString("."))
+            ))
+            .set("executeCommandProvider", Json.makeObject().set(
+                "commands", Json.makeArray().add(Json.makeString(RELOAD_COMMAND))
+            ));
+        var result: Json = Json.makeObject()
+            .set("capabilities", capabilities)
+            .set("serverInfo", Json.makeObject().set("name", Json.makeString("alusus-lsp")));
+        sendResult(message("id"), result);
+    }
+
+    func handleInitialized() {
+        initialized = true;
+        if Restarter.getCurrentApp().isNull() and !Restarter.isLoading() {
+            requestReload();
+        } else {
+            // A load started by watching files before the editor initialized.
+            publishAllDiagnostics();
+        }
+    }
+
+    func handleClientMessage(body: ref[String]) {
+        var message: Json = body.buf;
+        if !message.isObject() return;
+        var method: String = message("method");
+        var isRequest: Bool = message.has("id");
+        var params: ref[Json](message("params"));
+        if params.isMissing() and (startsWith(method, "textDocument/") || startsWith(method, "workspace/")) {
+            if isRequest sendResult(message("id"), Json.makeNull());
+            return;
+        }
+
+        if method == "initialize" {
+            handleInitialize(message);
+        } else if method == "initialized" {
+            handleInitialized();
+        } else if method == "shutdown" {
+            sendResult(message("id"), Json.makeNull());
+        } else if method == "exit" {
+            closeClient();
+        } else if method == "textDocument/didOpen" {
+            var document: ref[Json](params("textDocument"));
+            var uri: String = document("uri");
+            documents.set(uri, document("text")~cast[String]);
+            if getEntryFile().getLength() == 0 {
+                // Without an entry from the options, the first opened source file becomes the entry.
+                var path: String = uriToPath(uri);
+                if isSourceFile(path) {
+                    setEntryFile(path);
+                    if initialized requestReload();
+                }
+            }
+        } else if method == "textDocument/didChange" {
+            def changes: ref[Json](params("contentChanges"));
+            if changes.getLength() > 0 {
+                documents.set(
+                    params("textDocument")("uri")~cast[String], changes(changes.getLength() - 1)("text")~cast[String]
+                );
+            }
+        } else if method == "textDocument/didClose" {
+            documents.remove(params("textDocument")("uri")~cast[String]);
+        } else if method == "textDocument/didSave" {
+            var path: String = uriToPath(params("textDocument")("uri")~cast[String]);
+            if initialized && serverOptions.restartOnSave && isSourceFile(path) requestReload();
+        } else if method == "workspace/didChangeWatchedFiles" {
+            if initialized && serverOptions.restartOnWatchedFiles requestReload();
+        } else if method == "workspace/executeCommand" {
+            if params("command")~cast[String] == RELOAD_COMMAND {
+                log("Reload requested by the editor.");
+                requestReload();
+                sendResult(message("id"), Json.makeNull());
+            } else {
+                sendError(message("id"), -32601, "Command not supported.");
+            }
+        } else if method == "textDocument/completion" {
+            var linePrefix: String = getLinePrefix(
+                params("textDocument")("uri")~cast[String],
+                params("position")("line")~cast[Int], params("position")("character")~cast[Int]
+            );
+            params.set("linePrefix", Json.makeString(linePrefix.buf));
+            forwardRequest(message);
+        } else if method == "textDocument/hover" || method == "textDocument/definition"
+        || method == "textDocument/documentSymbol" {
+            forwardRequest(message);
+        } else if isRequest {
+            sendError(message("id"), -32601, "Method not supported.");
+        }
+    }
+
+    func handleClientInput() {
+        if !clientReader.fill() {
+            closeClient();
+            return;
+        }
+        var body: String;
+        while clientInFd != -1 && clientReader.next(body) handleClientMessage(body);
+    }
+
+    func openClient(inFd: Int, outFd: Int) {
+        clientInFd = inFd;
+        clientOutFd = outFd;
+        clientReader.init(inFd);
+        initialized = false;
+        Restarter.addFd(inFd, closure (fd: Int) { handleClientInput() });
+    }
+
+    // Ends the editor's connection, which stops the server.
+    func closeClient() {
+        if clientInFd == -1 return;
+        Restarter.removeFd(clientInFd);
+        clientInFd = -1;
+        Restarter.stop();
+    }
+
+    //==========================================================================
+    // Startup
+
+    // Starts the language server, which talks to the editor over stdio, and exits when the editor exits, or on
+    // `SIGTERM` or `SIGINT`. If the program wasn't started with `--opt jitCompileThread=0`, it's restarted with it
+    // first, which runs the statements before this call again.
+    func start(options: ref[Options]) {
+        Restarter.ensureForkableJit();
+        // For the logs before `Restarter.start`, which replaces the options with `restarterOptions`.
+        Restarter.options.logName = "alusus-lsp";
+        serverOptions = options;
+        launcherFiles = Core.getImportedFiles();
+
+        var restarterOptions: Restarter.Options;
+        restarterOptions.projectDir = options.projectDir;
+        restarterOptions.libraryExtraDirs = options.libraryExtraDirs;
+        // The first load waits for the editor, which may give the project's folder.
+        restarterOptions.loadOnStart = false;
+        restarterOptions.preload = options.preload;
+        restarterOptions.loadTimeout = options.loadTimeout;
+        restarterOptions.stopTimeout = options.stopTimeout;
+        // A load that fails leaves the previous worker answering.
+        restarterOptions.keepAppOnFailure = true;
+        restarterOptions.watch = options.watch;
+        restarterOptions.watchIgnoredDirs = options.watchIgnoredDirs;
+        restarterOptions.watchExtraDirs = options.watchExtraDirs;
+        restarterOptions.debounce = options.debounce;
+        restarterOptions.logName = "alusus-lsp";
+        // The server's own script is loaded once in the front process, and the editor restarts the server when it
+        // needs to, so changes to it are only logged.
+        restarterOptions.reexecOnLauncherChange = false;
+        restarterOptions.onAppStarted = closure (worker: ref[Restarter.ManagedProcess]) { onWorkerStarted() };
+        restarterOptions.onAppExited = closure (worker: ref[Restarter.ManagedProcess], reason: Int) {
+            onWorkerExited(reason);
+        };
+        restarterOptions.onLoadStarted = closure () { onLoadStarted() };
+        restarterOptions.onLoadFailed = closure (reason: Int) { onLoadFailed(reason) };
+        restarterOptions.onData = closure (worker: ref[Restarter.ManagedProcess], message: ref[String]) {
+            onWorkerData(message);
+        };
+        restarterOptions.onStopped = closure () { log("Exiting.") };
+        Restarter.setProjectDir(options.projectDir);
+        if Restarter.options.projectDir.getLength() > 0 {
+            Posix.chdir(Restarter.options.projectDir.buf);
+            setEntryFile(options.mainFile);
+        }
+
+        // Keep stdout for the editor, and send everything else printed to stdout (notices, logs) to stderr.
+        Posix.flush(0);
+        var outFd: Int = Posix.dup(Posix.STDOUT);
+        Posix.dup(Posix.STDERR, Posix.STDOUT);
+        Restarter.closeInWorkers(outFd);
+        openClient(Posix.STDIN, outFd);
+
+        log("Started.");
+        // Returns only in the worker of each load.
+        Restarter.start(restarterOptions);
+        runWorker();
+    }
+
+    // Reloads the project, once its entry file is known.
+    func requestReload() {
+        if getEntryFile().getLength() > 0 Restarter.requestRestart();
+    }
+}

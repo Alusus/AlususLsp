@@ -1,0 +1,19 @@
+Initialized: yes
+Diagnostics: 1, line 11: Unknown symbol.
+Hover: func greet(name: CharsPtr)
+Hover during the reload: func greet(name: CharsPtr)
+Diagnostics after saving: 2, line 11: Unknown symbol., line 12: Unknown symbol.
+Diagnostics after a crash: 3, line 11: Unknown symbol., line 12: Unknown symbol., line 1: The language server failed to load the project. Its preprocess code may have crashed.
+Hover after a crash: func greet(name: CharsPtr)
+Diagnostics after a hang: 3, line 11: Unknown symbol., line 12: Unknown symbol., line 1: Loading the project timed out. Its preprocess code may have hung.
+Hover after a hang: func greet(name: CharsPtr)
+Diagnostics after fixing: 1, line 11: Unknown symbol.
+Reload command answered: yes
+Diagnostics after the reload command: 1, line 11: Unknown symbol.
+Hover after the reload command: func greet(name: CharsPtr)
+Diagnostics after the worker crashed: 2, line 11: Unknown symbol., line 1: The language server crashed, and is loading the project again.
+Diagnostics after loading again: 1, line 11: Unknown symbol.
+Hover after loading again: func greet(name: CharsPtr)
+Shutdown answered: yes
+The server exited with code 0
+Server processes left: 0

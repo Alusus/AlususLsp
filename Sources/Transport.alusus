@@ -1,7 +1,7 @@
 /**
  * @file Sources/Transport.alusus
- * Reading and writing LSP-style messages (a Content-Length header followed by a JSON body) over file descriptors.
- * The same framing is used between the server and the editor, and between the server and its workers.
+ * Reading and writing LSP messages (a Content-Length header followed by a JSON body) over file descriptors, between
+ * the server and the editor.
  *
  * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
  *
@@ -11,42 +11,31 @@
  */
 //==============================================================================
 
-import "Srl/String";
-import "Srl/refs";
-
-@merge module AlususLsp {
+@merge module LanguageServer {
     module Transport {
-        use Srl;
-
         def HEADER_SEPARATOR: "\r\n\r\n";
         def CONTENT_LENGTH: "content-length:";
 
         // Accumulates the bytes read from a file descriptor and splits them into messages.
         class Reader {
-            def fd: Int[32];
-            def buffer: String;
-            def eof: Bool;
+            var fd: Int;
+            var buffer: String;
 
             handler this~init() {
                 this.fd = -1;
-                this.eof = false;
             }
 
-            handler this.init(fd: Int[32]) {
+            handler this.init(fd: Int) {
                 this.fd = fd;
-                this.eof = false;
                 this.buffer = "";
             }
 
             // Reads the bytes currently available, blocking until at least one byte arrives. Returns false once the
             // other end is closed.
             handler this.fill(): Bool {
-                def chunk: array[Char, 65536];
+                var chunk: array[Char, 65536];
                 var count: ArchInt = Posix.read(this.fd, chunk~ptr, 65535);
-                if count <= 0 {
-                    this.eof = true;
-                    return false;
-                }
+                if count <= 0 return false;
                 this.buffer.append(chunk~ptr, count);
                 return true;
             }
@@ -75,7 +64,7 @@ import "Srl/refs";
         }
 
         // Writes a message with its header. Returns false if the other end is closed.
-        func send(fd: Int[32], body: ref[String]): Bool {
+        func send(fd: Int, body: ref[String]): Bool {
             var header: String = "Content-Length: ";
             header += body.getLength()~cast[Int[64]];
             header += HEADER_SEPARATOR;
@@ -83,7 +72,7 @@ import "Srl/refs";
             return Posix.writeAll(fd, body.buf, body.getLength());
         }
 
-        func send(fd: Int[32], message: ref[Json]): Bool {
+        func send(fd: Int, message: ref[Json]): Bool {
             var body: String = message.toString();
             return send(fd, body);
         }

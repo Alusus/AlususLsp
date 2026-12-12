@@ -1,0 +1,73 @@
+/**
+ * @file Sources/worker.alusus
+ * The worker of the language server. Restarter forks one from the front process on each reload. It loads the project
+ * without running it, analyzes it, then becomes the running worker at `Restarter.ready()`, and answers the requests
+ * the front process forwards to it until it's replaced.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+@merge module LanguageServer {
+    // The notification a worker sends once it's running, with the project's diagnostics.
+    def WORKER_READY_METHOD: "alusus/workerReady";
+
+    func handleWorkerRequest(message: ref[Json]): Json {
+        var method: String = message("method");
+        var params: ref[Json](message("params"));
+        if method == "textDocument/hover" return handleHover(params);
+        if method == "textDocument/definition" return handleDefinition(params);
+        if method == "textDocument/completion" return handleCompletion(params);
+        if method == "textDocument/documentSymbol" return handleDocumentSymbol(params);
+        return Json.makeNull();
+    }
+
+    func exitWorker(code: Int) {
+        Posix.flush(0);
+        Posix.exitNow(code);
+    }
+
+    // Runs in the worker, after `Restarter.start` returns, and never returns. Analysis runs the project's preprocess
+    // code, which can crash or hang. Either fails the load, and the previous worker keeps answering.
+    func runWorker() {
+        // A load started by watching files before the entry file is known has nothing to load.
+        if getEntryFile().getLength() == 0 exitWorker(0);
+        if !Fs.exists(getEntryFile().buf) {
+            log(String.format("The entry file wasn't found: %s", getEntryFile().buf).buf);
+            exitWorker(2);
+        }
+        var startTime: Int[64] = Restarter.getTime();
+        prepareLoad();
+        Core.importFile(getEntryFile().buf);
+        analyzeProject();
+        log(String.format(
+            "Analyzed the project in %ims with %i notices", (Restarter.getTime() - startTime)~cast[Int],
+            collectedNotices.getLength()~cast[Int]
+        ).buf);
+
+        // Waits for the previous worker to stop.
+        Restarter.ready();
+
+        var channel: ref[Restarter.Channel](Restarter.getChannel());
+        var notification: Json = Json.makeObject()
+            .set("method", Json.makeString(WORKER_READY_METHOD))
+            .set("params", Json.makeObject().set("diagnostics", buildDiagnostics()));
+        if !channel.send(notification.toString()) exitWorker(0);
+
+        var body: String;
+        while channel.receive(body) {
+            var message: Json = body.buf;
+            if !message.isObject() continue;
+            var response: Json = Json.makeObject()
+                .set("jsonrpc", Json.makeString("2.0"))
+                .set("id", message("id"))
+                .set("result", handleWorkerRequest(message));
+            if !channel.send(response.toString()) break;
+        }
+        exitWorker(0);
+    }
+}

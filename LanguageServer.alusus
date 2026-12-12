@@ -1,0 +1,37 @@
+/**
+ * @file LanguageServer.alusus
+ * The Alusus language server. `alusus_lsp.alusus` starts it with the options from its command line.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+import "Srl/Console";
+import "Srl/String";
+import "Srl/Array";
+import "Srl/Map";
+import "Srl/Fs";
+import "Srl/refs";
+import "compiler";
+import "Apm";
+Apm.importPackage("Alusus/Json@0.3");
+Apm.importPackage("Alusus/Posix@0.1");
+Apm.importPackage("Alusus/Restarter@0.1");
+
+@merge module LanguageServer {
+    use Srl;
+    use Core.Basic;
+    use Core.Ast;
+}
+
+import "Sources/server";
+import "Sources/worker";
+import "Sources/analysis";
+import "Sources/CompletionCollector";
+import "Sources/Transport";
+import "Sources/keywords";
+import "Sources/common";

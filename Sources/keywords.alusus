@@ -1,5 +1,5 @@
 /**
- * @file Sources/Keywords.alusus
+ * @file Sources/keywords.alusus
  * Translations of the language's keywords, used to write declarations in the language of a localized name.
  *
  * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
@@ -10,16 +10,11 @@
  */
 //==============================================================================
 
-import "Srl/String";
-import "Srl/Map";
-
-@merge module AlususLsp {
-    use Srl;
-
+@merge module LanguageServer {
     // The translations, keyed by the language and the keyword's English form, e.g. `ar:class`. The compiler accepts
     // some keywords in more than one form; each is translated to its preferred form. Punctuation that differs between
     // languages is included too.
-    def keywordTranslations: Map[String, String];
+    var keywordTranslations: Map[String, String];
 
     func addKeywordTranslation(lang: CharsPtr, keyword: CharsPtr, translation: CharsPtr) {
         keywordTranslations.set(String.format("%s:%s", lang, keyword), String(translation));
@@ -81,7 +76,6 @@ import "Srl/Map";
     // Returns the given keyword in the given language, or the keyword itself if it has no translation in that language.
     func translateKeyword(keyword: CharsPtr, lang: ref[String]): String {
         if lang.getLength() == 0 return String(keyword);
-        if keywordTranslations.getLength() == 0 initKeywordTranslations();
         var index: ArchInt = keywordTranslations.findPos(String.format("%s:%s", lang.buf, keyword));
         if index == -1 return String(keyword);
         return keywordTranslations.valAt(index);
@@ -90,10 +84,8 @@ import "Srl/Map";
     // Finds a keyword in any language, giving its English form and its language: the empty language for an English
     // keyword, or the language of a translation. Returns false if the word isn't a keyword.
     func findKeyword(word: ref[String], keyword: ref[String], lang: ref[String]): Bool {
-        if keywordTranslations.getLength() == 0 initKeywordTranslations();
-        def i: ArchInt;
-        for i = 0, i < keywordTranslations.getLength(), ++i {
-            def key: ref[String](keywordTranslations.keyAt(i));
+        for i: ArchInt = 0, i < keywordTranslations.getLength(), ++i {
+            var key: ref[String](keywordTranslations.keyAt(i));
             var separator: ArchInt = key.find(':');
             var english: String = key.slice(separator + 1, key.getLength() - separator - 1);
             if english == word.buf || keywordTranslations.valAt(i) == word.buf {
@@ -109,7 +101,7 @@ import "Srl/Map";
     // that are keywords are translated even if they're used as names, which is rare.
     func translateKeywords(text: ref[String], lang: ref[String]): String {
         if lang.getLength() == 0 return text;
-        def result: String;
+        var result: String;
         var start: ArchInt = 0;
         while start < text.getLength() {
             var end: ArchInt = start;

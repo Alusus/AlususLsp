@@ -1,0 +1,122 @@
+/**
+ * @file Sources/CompletionCollector.alusus
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+@merge module LanguageServer {
+    class CompletionCollector {
+        // A JSON array, set by the user of the collector.
+        var items: Json;
+        var names: Map[String, Bool];
+        var prefix: String;
+        // The language of the names to offer, if known. Only names in that language are offered, or primary names for
+        // the empty language. When it isn't known, all the names of each definition are offered.
+        var lang: String;
+        var isLangKnown: Bool;
+        var access: Int;
+
+        handler this~init() {
+            this.isLangKnown = false;
+            this.access = MemberAccess.ALL;
+        }
+
+        handler this.add(definition: ref[Definition]) {
+            if this.access != MemberAccess.ALL {
+                var isObject: Bool = isObjectMember(resolveAlias(definition));
+                if isObject != (this.access == MemberAccess.OBJECT) return;
+            }
+            if !this.isLangKnown {
+                this.addName(definition, definition.name.value, String());
+                var localizations: Array[NameLocalization] = definition.getNameLocalizations();
+                for i: ArchInt = 0, i < localizations.getLength(), ++i {
+                    this.addName(definition, localizations(i).name, localizations(i).lang);
+                }
+                return;
+            }
+            if this.lang.getLength() == 0 {
+                this.addName(definition, definition.name.value, this.lang);
+                return;
+            }
+            var localizations: Array[NameLocalization] = definition.getNameLocalizations(this.lang.buf);
+            for i: ArchInt = 0, i < localizations.getLength(), ++i {
+                this.addName(definition, localizations(i).name, this.lang);
+            }
+        }
+
+        // Returns whether a name should be offered: an identifier other than `this`, matching the prefix, and not
+        // offered already. Records it as offered.
+        handler this.accept(name: ref[String]): Bool {
+            if !isIdentifierName(name) || name == "this" return false;
+            if this.prefix.getLength() > 0 && !startsWith(name, this.prefix.buf) return false;
+            if this.names.findPos(name) != -1 return false;
+            this.names.set(name, true);
+            return true;
+        }
+
+        // Adds a name of a definition, with the definition's declaration in the name's language.
+        handler this.addName(definition: ref[Definition], name: ref[String], nameLang: ref[String]) {
+            if !this.accept(name) return;
+            // An alias takes the kind and declaration of the element it refers to.
+            var target: ref[Definition](resolveAlias(definition));
+            var item: Json = Json.makeObject()
+                .set("label", Json.makeString(name.buf))
+                .set("kind", Json.makeInt(getCompletionKind(target)));
+            if this.items.getLength() < 300 {
+                var declaration: String = getLocalizedDeclaration(target, nameLang);
+                if declaration.getLength() > 0 item.set("detail", Json.makeString(declaration.buf));
+            }
+            this.items.add(item);
+        }
+
+        // Adds the definitions of a scope's body, and, for types, the members of its `@injection` definitions.
+        handler this.addScopeDefinitions(scope: ref[Node], isMember: Bool, depth: Int) {
+            var container: ref[Containing[Node]](getInterface[scope, Containing[Node]]);
+            if container~ptr == 0 return;
+            for i: Int = 0, i < container.getElementCount()~cast[Int], ++i {
+                var child: ref[Node](container.getElement(i));
+                if child~ptr == 0 || !isDerivedFrom[child, Definition] continue;
+                this.add(castRef[child, Definition]);
+                if isMember && depth < 4 && Spp.astMgr.isInjection(child) {
+                    var injectedScope: ref[Node](getMembersScope(getDefinitionType(castRef[child, Definition])));
+                    if injectedScope~ptr != 0 this.addScopeDefinitions(injectedScope, true, depth + 1);
+                }
+            }
+        }
+
+        handler this.addArgs(fn: ref[Spp.Ast.Function]) {
+            if fn.type~ptr == 0 || fn.type.argTypes~ptr == 0 return;
+            var args: ref[MapContaining[Node]](getInterface[fn.type.argTypes, MapContaining[Node]]);
+            for i: Int = 0, i < args.getElementCount()~cast[Int], ++i {
+                var name: String = args.getElementKey(i);
+                if !this.accept(name) continue;
+                this.items.add(Json.makeObject().set("label", Json.makeString(name.buf)).set("kind", Json.makeInt(6)));
+            }
+        }
+
+        // Adds everything visible from the given node: the definitions of every enclosing scope, function arguments,
+        // and the contents of the modules brought in with `use`.
+        handler this.addVisible(anchor: ref[Node]) {
+            var node: ref[Node](anchor);
+            while node~ptr != 0 {
+                if isDerivedFrom[node, Spp.Ast.Function] {
+                    this.addArgs(castRef[node, Spp.Ast.Function]);
+                } else if isDerivedFrom[node, Scope] {
+                    this.addScopeDefinitions(node, false, 0);
+                    this.addBridges(node);
+                }
+                node~no_deref = node.owner;
+            }
+        }
+
+        handler this.addBridges(scope: ref[Node]) {
+            var modules: Array[ref[Node]] = getUsedModules(scope);
+            for i: ArchInt = 0, i < modules.getLength(), ++i this.addScopeDefinitions(modules(i), false, 0);
+        }
+    }
+}

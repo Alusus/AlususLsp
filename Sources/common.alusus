@@ -1,5 +1,5 @@
 /**
- * @file Sources/Common.alusus
+ * @file Sources/common.alusus
  * Helpers shared by the language server's front process and its workers.
  *
  * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
@@ -10,30 +10,37 @@
  */
 //==============================================================================
 
-import "Srl/Console";
-import "Srl/String";
-import "Srl/Array";
-import "Srl/Fs";
-import "compiler";
-
-@merge module AlususLsp {
-    use Srl;
-    use Core.Basic;
-    use Core.Ast;
-
-    // The project's folder, with a trailing slash, and its entry file. Files under the folder are user files, except
-    // for the ones under its `.apm` folder, which are packages.
-    def workspaceDir: String;
-    def entryFile: String;
+@merge module LanguageServer {
+    // The files imported before the server was started, such as the script that started it. They aren't user files,
+    // even if they're in the project's folder.
+    def launcherFiles: Array[String];
 
     // The root statements of user files that the root execution filter stopped from running. They're checked for
     // errors after loading, without running them.
     def skippedRootStatements: Array[ref[Node]];
 
-    // stdout is redirected to stderr, so logs show up in the editor's output panel for the server.
+    // TODO: Use Logger library.
+
+    // Logs go to stdout, which is redirected to stderr when the editor talks to the server over stdio, so they show up
+    // in the editor's output panel for the server.
     func log(message: CharsPtr) {
-        Console.print("[alusus-lsp %i] %s\n", Posix.getpid(), message);
-        Posix.flush(0);
+        Restarter.log(message);
+    }
+
+    // The project's main file, with an absolute path. Empty until it's known.
+    def entryFile: String;
+
+    func getEntryFile(): ref[String] {
+        return entryFile;
+    }
+
+    // Sets the project's main file. A relative path is relative to the project's folder.
+    func setEntryFile(path: ref[String]) {
+        if path.getLength() == 0 {
+            entryFile = String();
+            return;
+        }
+        entryFile = Restarter.normalizeFile(path, Restarter.options.projectDir);
     }
 
     func startsWith(str: ref[String], prefix: CharsPtr): Bool {
@@ -47,11 +54,11 @@ import "compiler";
         return String.compare(str.buf~cnt(length - suffixLength)~ptr, suffix) == 0;
     }
 
+    // User files are the project's files, as Restarter defines them: the files under the project's folder, except
+    // the ones under its `.apm` folder and `libraryExtraDirs`. Everything else is a library file.
     func isUserFile(path: ref[String]): Bool {
-        if workspaceDir.getLength() == 0 return false;
-        if !startsWith(path, workspaceDir.buf) return false;
-        var apmDir: String = workspaceDir + ".apm/";
-        return !startsWith(path, apmDir.buf);
+        if !Restarter.isProjectFile(path) return false;
+        return launcherFiles.findPos(path) == -1;
     }
 
     func isSourceFile(path: ref[String]): Bool {
@@ -74,8 +81,7 @@ import "compiler";
     // which matches for every character in the basic multilingual plane, including Arabic.
     func countChars(s: CharsPtr, byteCount: ArchInt): Int {
         var count: Int = 0;
-        def i: ArchInt;
-        for i = 0, i < byteCount && s~cnt(i) != 0, ++i {
+        for i: ArchInt = 0, i < byteCount && s~cnt(i) != 0, ++i {
             if (s~cnt(i)~cast[Int] & 0xC0) != 0x80 { ++count }
         }
         return count;
@@ -84,7 +90,7 @@ import "compiler";
     // Returns the byte offset of the given character (code point) index within a UTF-8 string.
     func charIndexToByteOffset(s: CharsPtr, charIndex: Int): ArchInt {
         var count: Int = 0;
-        def i: ArchInt;
+        var i: ArchInt;
         for i = 0, s~cnt(i) != 0, ++i {
             if (s~cnt(i)~cast[Int] & 0xC0) != 0x80 {
                 if count == charIndex return i;
@@ -103,11 +109,10 @@ import "compiler";
     }
 
     func uriToPath(uri: ref[String]): String {
-        def result: String;
+        var result: String;
         var start: ArchInt = 0;
         if startsWith(uri, "file://") start = 7;
-        def i: ArchInt;
-        for i = start, i < uri.getLength(), ++i {
+        for i: ArchInt = start, i < uri.getLength(), ++i {
             var c: Char = uri(i);
             if c == '%' && i + 2 < uri.getLength() {
                 var high: Int = String.parseHexDigit(uri(i + 1));
@@ -125,11 +130,10 @@ import "compiler";
 
     func pathToUri(path: ref[String]): String {
         var result: String = "file://";
-        def i: ArchInt;
-        for i = 0, i < path.getLength(), ++i {
+        for i: ArchInt = 0, i < path.getLength(), ++i {
             var c: Char = path(i);
-            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-            || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' {
+            if (c >= 'a' && c <= 'z') or (c >= 'A' && c <= 'Z') or (c >= '0' && c <= '9')
+            or c == '/' or c == '-' or c == '_' or c == '.' or c == '~' {
                 result += c;
             } else {
                 result += '%';
@@ -140,12 +144,6 @@ import "compiler";
         return result;
     }
 
-    func getAbsolutePath(path: ref[String]): String {
-        def buf: array[Char, 4096];
-        if Fs.getAbsolutePath(path.buf, buf~ptr) == 0 return path;
-        return String(buf~ptr);
-    }
-
     //==========================================================================
     // AST Locations
 
@@ -154,7 +152,7 @@ import "compiler";
     func findLocation(node: ref[Node], result: ref[SourceLocationInfo]): Bool {
         if node~ptr == 0 return false;
         if findOwnLocation(node, result) return true;
-        def owner: ref[Node](node.owner);
+        var owner: ref[Node](node.owner);
         while owner~ptr != 0 {
             var locations: Array[SourceLocationInfo] = owner.getSourceLocations();
             if locations.getLength() > 0 {
@@ -172,11 +170,10 @@ import "compiler";
             result = locations(0);
             return true;
         }
-        def container: ref[Containing[Node]](getInterface[node, Containing[Node]]);
+        var container: ref[Containing[Node]](getInterface[node, Containing[Node]]);
         if container~ptr == 0 return false;
-        def i: Int;
-        for i = 0, i < container.getElementCount()~cast[Int], ++i {
-            def child: ref[Node](container.getElement(i));
+        for i: Int = 0, i < container.getElementCount()~cast[Int], ++i {
+            var child: ref[Node](container.getElement(i));
             if child~ptr == 0 || child.owner~ptr != node~ptr continue;
             if findOwnLocation(child, result) return true;
         }
@@ -184,7 +181,7 @@ import "compiler";
     }
 
     func findPath(node: ref[Node]): String {
-        def location: SourceLocationInfo;
+        var location: SourceLocationInfo;
         if findLocation(node, location) return location.filename;
         return String();
     }
@@ -205,18 +202,18 @@ import "compiler";
     }
 
     func isImportCallee(callee: ref[Node]): Bool {
-        def identifier: ref[Identifier];
+        var identifier: ref[Identifier];
         if isDerivedFrom[callee, Identifier] {
             identifier~no_deref = castRef[callee, Identifier];
         } else if isDerivedFrom[callee, LinkOperator] {
-            def second: ref[Node](castRef[callee, LinkOperator].second);
+            var second: ref[Node](castRef[callee, LinkOperator].second);
             if !isDerivedFrom[second, Identifier] return false;
             identifier~no_deref = castRef[second, Identifier];
         } else {
             return false;
         }
-        def name: ref[String](identifier.value.value);
-        return name == "importFile" || name == "importPackage" || name == "اشمل_ملفا" || name == "اشمل_حزمة";
+        var name: ref[String](identifier.value.value);
+        return name == "importFile" or name == "importPackage" or name == "اشمل_ملفا" or name == "اشمل_حزمة";
     }
 
     func isImportStatement(statement: ref[Node]): Bool {
@@ -235,12 +232,31 @@ import "compiler";
         if body~ptr == 0 return true;
         if isDerivedFrom[body, Spp.Ast.Block] {
             def container: ref[Containing[Node]](getInterface[body, Containing[Node]]);
-            def i: Int;
-            for i = 0, i < container.getElementCount()~cast[Int], ++i {
+            for i: Int = 0, i < container.getElementCount()~cast[Int], ++i {
                 if !isImportStatement(container.getElement(i)) return false;
             }
             return true;
         }
         return isImportStatement(body);
+    }
+
+    //==========================================================================
+    // JSON Helpers
+
+    func makePosition(line: Int, character: Int): Json {
+        return Json.makeObject().set("line", Json.makeInt(line)).set("character", Json.makeInt(character));
+    }
+
+    // Makes a range from a line and column (starting from 1) and a length in characters.
+    func makeRange(line: Int, column: Int, length: Int): Json {
+        return Json.makeObject()
+            .set("start", makePosition(line - 1, column - 1))
+            .set("end", makePosition(line - 1, column - 1 + length));
+    }
+
+    func makeLocation(path: ref[String], line: Int, column: Int, length: Int): Json {
+        return Json.makeObject()
+            .set("uri", Json.makeString(pathToUri(path).buf))
+            .set("range", makeRange(line, column, length));
     }
 }

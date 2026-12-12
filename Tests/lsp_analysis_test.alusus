@@ -1,17 +1,9 @@
 import "Srl/Console";
 import "Srl/String";
-import "Apm";
-Apm.importPackage("Alusus/Json@0.3");
-Apm.importPackage("Alusus/Posix@0.1");
-import "../Sources/Transport";
-import "../Sources/Common";
-import "../Sources/Keywords";
-import "../Sources/Analysis";
-import "../Sources/Worker";
-import "../Sources/Server";
+import "../LanguageServer";
 use Srl;
 
-// Tests the language server's analysis, which runs in its worker processes: loading a project without running it,
+// Tests the language server's analysis, which runs in its service processes: loading a project without running it,
 // collecting its diagnostics, and answering queries. The project is in the lsp_project folder. The server's process
 // management (forking workers and talking to the editor) isn't covered here.
 
@@ -25,110 +17,121 @@ module LspAnalysisTest {
     }
 
     func makeParams(file: CharsPtr, line: Int, character: Int, linePrefix: CharsPtr): Json {
-        var path: String = AlususLsp.workspaceDir + file;
+        var path: String = Restarter.options.projectDir + file;
         var document: Json = Json.makeObject();
-        document.set("uri", Json.makeString(AlususLsp.pathToUri(path).buf));
+        document.set("uri", Json.makeString(LanguageServer.pathToUri(path).buf));
         var params: Json = Json.makeObject();
         params.set("textDocument", document);
-        params.set("position", AlususLsp.makePosition(line, character));
+        params.set("position", LanguageServer.makePosition(line, character));
         params.set("linePrefix", Json.makeString(linePrefix));
         return params;
     }
 
+    // Loads and analyzes the project in this process, without a front process.
+    func loadProject(): Bool {
+        LanguageServer.prepareLoad();
+        if !Fs.exists(LanguageServer.getEntryFile().buf) {
+            LanguageServer.log(String.format("Entry file not found: %s", LanguageServer.getEntryFile().buf).buf);
+            return false;
+        }
+        Core.importFile(LanguageServer.getEntryFile().buf);
+        LanguageServer.analyzeProject();
+        return true;
+    }
+
     func run {
-        AlususLsp.workspaceDir = Spp.astMgr.getSourceDirectoryForElement(LspAnalysisTest~ast) + "lsp_project/";
-        AlususLsp.entryFile = AlususLsp.workspaceDir + "main-ignore.alusus";
-        workspaceUri = AlususLsp.pathToUri(AlususLsp.workspaceDir);
-        Core.setRootExecutionFilter(AlususLsp.filterRootElement~ptr);
-        if !AlususLsp.loadProject() {
+        Restarter.setProjectDir(Spp.astMgr.getSourceDirectoryForElement(LspAnalysisTest~ast) + "lsp_project/");
+        LanguageServer.setEntryFile(String("main-ignore.alusus"));
+        workspaceUri = LanguageServer.pathToUri(Restarter.options.projectDir);
+        if !loadProject() {
             Console.print("Loading failed.\n");
             return;
         }
         Console.print("The project is loaded.\n");
 
-        print("diagnostics", AlususLsp.buildDiagnostics());
-        print("hover Point", AlususLsp.handleHover(makeParams("main-ignore.alusus", 12, 21, "")));
-        print("hover نقطة definition", AlususLsp.handleHover(makeParams("main-ignore.alusus", 12, 8, "")));
-        print("hover generated", AlususLsp.handleHover(makeParams("main-ignore.alusus", 14, 6, "")));
-        print("definition sum", AlususLsp.handleDefinition(makeParams("main-ignore.alusus", 14, 23, "")));
-        print("definition Shapes", AlususLsp.handleDefinition(makeParams("main-ignore.alusus", 12, 14, "")));
-        print("completion g.", AlususLsp.handleCompletion(makeParams("main-ignore.alusus", 14, 6, "    g.")));
+        print("diagnostics", LanguageServer.buildDiagnostics());
+        print("hover Point", LanguageServer.handleHover(makeParams("main-ignore.alusus", 12, 21, "")));
+        print("hover نقطة definition", LanguageServer.handleHover(makeParams("main-ignore.alusus", 12, 8, "")));
+        print("hover generated", LanguageServer.handleHover(makeParams("main-ignore.alusus", 14, 6, "")));
+        print("definition sum", LanguageServer.handleDefinition(makeParams("main-ignore.alusus", 14, 23, "")));
+        print("definition Shapes", LanguageServer.handleDefinition(makeParams("main-ignore.alusus", 12, 14, "")));
+        print("completion g.", LanguageServer.handleCompletion(makeParams("main-ignore.alusus", 14, 6, "    g.")));
         print(
             "completion نقطة.",
-            AlususLsp.handleCompletion(makeParams("main-ignore.alusus", 14, 9, "    نقطة."))
+            LanguageServer.handleCompletion(makeParams("main-ignore.alusus", 14, 9, "    نقطة."))
         );
         print(
             "completion Shapes.Po",
-            AlususLsp.handleCompletion(makeParams("main-ignore.alusus", 14, 4, "    Shapes.Po"))
+            LanguageServer.handleCompletion(makeParams("main-ignore.alusus", 14, 4, "    Shapes.Po"))
         );
-        print("completion us", AlususLsp.handleCompletion(makeParams("main-ignore.alusus", 14, 4, "    us")));
-        print("symbols", AlususLsp.handleDocumentSymbol(makeParams("shapes-ignore.alusus", 0, 0, "")));
-        print("hover alias use", AlususLsp.handleHover(makeParams("main-ignore.alusus", 24, 18, "")));
-        print("hover alias definition", AlususLsp.handleHover(makeParams("shapes-ignore.alusus", 7, 8, "")));
-        print("definition alias use", AlususLsp.handleDefinition(makeParams("main-ignore.alusus", 24, 18, "")));
-        print("completion Shapes.", AlususLsp.handleCompletion(makeParams("main-ignore.alusus", 25, 11, "    Shapes.")));
-        print("completion p.", AlususLsp.handleCompletion(makeParams("main-ignore.alusus", 25, 6, "    p.")));
+        print("completion us", LanguageServer.handleCompletion(makeParams("main-ignore.alusus", 14, 4, "    us")));
+        print("symbols", LanguageServer.handleDocumentSymbol(makeParams("shapes-ignore.alusus", 0, 0, "")));
+        print("hover alias use", LanguageServer.handleHover(makeParams("main-ignore.alusus", 24, 18, "")));
+        print("hover alias definition", LanguageServer.handleHover(makeParams("shapes-ignore.alusus", 7, 8, "")));
+        print("definition alias use", LanguageServer.handleDefinition(makeParams("main-ignore.alusus", 24, 18, "")));
+        print("completion Shapes.", LanguageServer.handleCompletion(makeParams("main-ignore.alusus", 25, 11, "    Shapes.")));
+        print("completion p.", LanguageServer.handleCompletion(makeParams("main-ignore.alusus", 25, 6, "    p.")));
 
         // Localized names. Elements referred to by a localized name are described, and their members completed, in
         // the language of that name.
         var localized: CharsPtr = "localized-ignore.أسس";
-        print("hover localized library function", AlususLsp.handleHover(makeParams(localized, 5, 7, "")));
+        print("hover localized library function", LanguageServer.handleHover(makeParams(localized, 5, 7, "")));
         // The library's path depends on where Alusus is, so only the part from `Srl/` on is printed.
-        var definitions: Json = AlususLsp.handleDefinition(makeParams(localized, 5, 7, ""));
+        var definitions: Json = LanguageServer.handleDefinition(makeParams(localized, 5, 7, ""));
         var uri: String = definitions(0)("uri")~cast[String];
         Console.print(
             "definition localized library function: %i locations, the first in %s at %s\n",
             definitions.getLength()~cast[Int], uri.slice(uri.findLast("/Srl/") + 1, uri.getLength()).buf,
             definitions(0)("range").toString().buf
         );
-        print("completion localized م.", AlususLsp.handleCompletion(makeParams(localized, 5, 6, "    م.")));
-        print("completion localized م.أض", AlususLsp.handleCompletion(makeParams(localized, 5, 8, "    م.أض")));
-        print("hover localized user class", AlususLsp.handleHover(makeParams(localized, 6, 19, "")));
-        print("hover localized user member", AlususLsp.handleHover(makeParams(localized, 7, 13, "")));
-        print("completion localized ن.", AlususLsp.handleCompletion(makeParams(localized, 7, 6, "    ن.")));
+        print("completion localized م.", LanguageServer.handleCompletion(makeParams(localized, 5, 6, "    م.")));
+        print("completion localized م.أض", LanguageServer.handleCompletion(makeParams(localized, 5, 8, "    م.أض")));
+        print("hover localized user class", LanguageServer.handleHover(makeParams(localized, 6, 19, "")));
+        print("hover localized user member", LanguageServer.handleHover(makeParams(localized, 7, 13, "")));
+        print("completion localized ن.", LanguageServer.handleCompletion(makeParams(localized, 7, 6, "    ن.")));
         print(
             "completion localized enum",
-            AlususLsp.handleCompletion(makeParams(localized, 9, 28, "    خ = نـبم.خـيارات_الساعي."))
+            LanguageServer.handleCompletion(makeParams(localized, 9, 28, "    خ = نـبم.خـيارات_الساعي."))
         );
         print(
             "completion enum",
-            AlususLsp.handleCompletion(makeParams(localized, 9, 28, "    x = Spp.SeekerFlags.SKIP_OWN"))
+            LanguageServer.handleCompletion(makeParams(localized, 9, 28, "    x = Spp.SeekerFlags.SKIP_OWN"))
         );
-        print("completion unqualified مـت", AlususLsp.handleCompletion(makeParams(localized, 5, 7, "    مـت")));
-        print("hover localization name", AlususLsp.handleHover(makeParams("shapes-ignore.alusus", 12, 21, "")));
-        print("hover localization target", AlususLsp.handleHover(makeParams("shapes-ignore.alusus", 12, 28, "")));
+        print("completion unqualified مـت", LanguageServer.handleCompletion(makeParams(localized, 5, 7, "    مـت")));
+        print("hover localization name", LanguageServer.handleHover(makeParams("shapes-ignore.alusus", 12, 21, "")));
+        print("hover localization target", LanguageServer.handleHover(makeParams("shapes-ignore.alusus", 12, 28, "")));
         print(
             "definition localization name",
-            AlususLsp.handleDefinition(makeParams("shapes-ignore.alusus", 15, 26, ""))
+            LanguageServer.handleDefinition(makeParams("shapes-ignore.alusus", 15, 26, ""))
         );
 
         // Declarations in a localized language use that language's keywords, and member completion only gives the
         // names in the language of the qualifiers, and the members that can be accessed through them: object
         // members through variables, and shared members through types.
-        print("hover localized string function", AlususLsp.handleHover(makeParams(localized, 14, 8, "")));
-        print("completion localized نص.قط", AlususLsp.handleCompletion(makeParams(localized, 14, 9, "    نص.قط")));
+        print("hover localized string function", LanguageServer.handleHover(makeParams(localized, 14, 8, "")));
+        print("completion localized نص.قط", LanguageServer.handleCompletion(makeParams(localized, 14, 9, "    نص.قط")));
         print(
             "completion String.parse",
-            AlususLsp.handleCompletion(makeParams(localized, 14, 9, "    String.parse"))
+            LanguageServer.handleCompletion(makeParams(localized, 14, 9, "    String.parse"))
         );
         print(
             "completion localized type",
-            AlususLsp.handleCompletion(makeParams(localized, 7, 20, "    Shapes.نـقطة."))
+            LanguageServer.handleCompletion(makeParams(localized, 7, 20, "    Shapes.نـقطة."))
         );
-        print("completion type", AlususLsp.handleCompletion(makeParams(localized, 7, 20, "    Shapes.Point.")));
-        print("completion هذا.", AlususLsp.handleCompletion(makeParams("shapes-ignore.alusus", 4, 40, "    هذا.")));
-        print("completion this.", AlususLsp.handleCompletion(makeParams("shapes-ignore.alusus", 4, 40, "    this.")));
-        print("hover localized template", AlususLsp.handleHover(makeParams(localized, 4, 20, "")));
+        print("completion type", LanguageServer.handleCompletion(makeParams(localized, 7, 20, "    Shapes.Point.")));
+        print("completion هذا.", LanguageServer.handleCompletion(makeParams("shapes-ignore.alusus", 4, 40, "    هذا.")));
+        print("completion this.", LanguageServer.handleCompletion(makeParams("shapes-ignore.alusus", 4, 40, "    this.")));
+        print("hover localized template", LanguageServer.handleHover(makeParams(localized, 4, 20, "")));
         // Shared functions of a template instance, like `String.replace` (from `StringBase[Char]`), are described
         // by their declaration in the template body, without the object members of the same name.
-        print("hover String.replace", AlususLsp.handleHover(makeParams("main-ignore.alusus", 30, 12, "")));
+        print("hover String.replace", LanguageServer.handleHover(makeParams("main-ignore.alusus", 30, 12, "")));
         print(
             "completion String.re",
-            AlususLsp.handleCompletion(makeParams("main-ignore.alusus", 30, 13, "    String.re"))
+            LanguageServer.handleCompletion(makeParams("main-ignore.alusus", 30, 13, "    String.re"))
         );
         print(
             "hover localized template with defaults",
-            AlususLsp.handleHover(makeParams("shapes-ignore.alusus", 24, 17, ""))
+            LanguageServer.handleHover(makeParams("shapes-ignore.alusus", 24, 17, ""))
         );
     }
 }

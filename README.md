@@ -1,4 +1,4 @@
-# Alusus Language Server
+# Alusus Language Server (`Alusus/LanguageServer`)
 
 A [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) server for Alusus projects. It
 gives editors that support LSP the following features for Alusus code:
@@ -13,10 +13,10 @@ gives editors that support LSP the following features for Alusus code:
 Localized names, like the Arabic names libraries give their members with `localization` (`ترجمة`), are handled in
 the language of the name used:
 
-* An element referred to by a localized name is described in that name's language. For example, hovering `أضف` in
-  `م.أضف(1)` shows `عملية هذا.أضف(item: T)` and `مـتم.مـصفوفة.أضف`, not `handler this.add(item: T)` and
+* An element referred to by a localized name is described in that name's language. For example, hovering `أضف`
+  in `م.أضف(1)` shows `عملية هذا.أضف(item: T)` and `مـتم.مـصفوفة.أضف`, not `handler this.add(item: T)` and
   `Srl.Array.add`. The declaration is made from the AST, with the names it refers to, the keywords, and punctuation
-  like `،` in that language. Keywords are translated with a dictionary in `Sources/Keywords.alusus`. The hover also
+  like `،` in that language. Keywords are translated with a dictionary in `Sources/keywords.alusus`. The hover also
   lists the element's other names.
 * Member completion offers only the names in the language of the last qualifier before the dot, e.g. the Arabic names
   after `م.` if `م` is declared with the type `مـصفوفة[صـحيح]`, and the English names after `String.`. A variable takes
@@ -38,53 +38,133 @@ itself, running its preprocessing as a normal build would, but without running t
 
 * Alusus 1.0.0 or later. The server uses compiler APIs added in that version (`Core.setRootExecutionFilter`,
   `Core.addNoticeListener`, `Spp.buildMgr.checkElements`, and others).
-* Linux or macOS. The server uses `fork`, so it doesn't run on Windows.
+* Linux. The server uses `fork`, so it doesn't run on Windows, and the Posix library it uses targets Linux.
+* The `Alusus/Restarter`, `Alusus/Posix` and `Alusus/Json` packages.
 
-## Usage
+## Running the Server
 
-The server talks LSP over its standard input and output, so it's started by the editor:
+The editor starts the server, and talks to it over stdin and stdout:
 
 ```
-alusus-lsp [<workspace folder> [<entry file>]] [--no-preload]
+alusus-lsp [<workspace folder> [<entry file>]] [--no-preload] [--watch] [--load-timeout <seconds>]
 ```
 
 * **workspace folder:** The root folder of the project. Defaults to the root folder the editor sends when initializing.
 * **entry file:** The project's main source file, which imports the rest of the project. A relative path is relative to
   the workspace folder. Defaults to the first Alusus source file the editor opens.
 * **--no-preload:** Loads the project's libraries from scratch on every reload. See [Preloading Libraries](#preloading-libraries).
+* **--watch:** Reloads when the project's files change on disk, besides when the editor saves them.
+* **--load-timeout:** Seconds loading and analyzing the project may take before the load counts as hung. 120 by
+  default.
 
-`alusus-lsp` is a script that runs the server with `alusus --opt jitCompileThread=0`, which the server needs (see
-[Forking](#forking)). If the server is started without that option, it restarts itself with it.
+`alusus-lsp` is a script that runs `alusus_lsp.alusus` with `alusus --opt jitCompileThread=0`, which the server needs
+(see [Forking](#forking)). If the server is started without that option, it restarts itself with it.
 
-To use the server with an editor, configure the editor's LSP client to start `alusus-lsp` for `.alusus` and `.أسس`
-files, passing the workspace folder and the entry file as arguments. The server writes its logs to standard error,
-which most editors show in the server's output log.
+The server writes its logs to standard error, which most editors show in the server's output log.
+
+## Starting from a Script
+
+`alusus_lsp.alusus` starts the server through the `Alusus/LanguageServer` package, which a script can use too, e.g. a
+project's own `lsp.alusus` that the editor starts instead of `alusus-lsp`:
+
+```
+import "Apm";
+Apm.importPackage("Alusus/LanguageServer@0.1");
+
+func startLanguageServer {
+    def options: LanguageServer.Options;
+    options.mainFile = "app.alusus";
+    options.projectDir = ".";
+    LanguageServer.start(options);
+}
+
+startLanguageServer();
+```
+
+`LanguageServer.start` doesn't return. The server exits when the editor exits, or on `SIGTERM` or `SIGINT`. If the
+script wasn't started with `--opt jitCompileThread=0`, it's restarted with that option first, which runs the
+statements before `start` again.
+
+### Options
+
+| Field | Default | Description |
+|---|---|---|
+| `mainFile: String` | | The project's main file. A relative path is relative to `projectDir`. If empty, the first source file the editor opens. |
+| `projectDir: String` | | The project's folder. If empty, the root folder the editor sends. |
+| `libraryExtraDirs: Array[String]` | | Folders in the project that hold library code. The project's `.apm` folder is always treated this way. |
+| `preload: Bool` | true | Whether libraries are preloaded. See [Preloading Libraries](#preloading-libraries). |
+| `restartOnSave: Bool` | true | Whether saving a source file in the editor reloads. |
+| `restartOnWatchedFiles: Bool` | true | Whether the editor's `workspace/didChangeWatchedFiles` reloads. |
+| `watch: Bool` | false | Whether the server watches the project's files itself. |
+| `watchIgnoredDirs: Array[String]` | | Folders not to watch. |
+| `watchExtraDirs: Array[String]` | | Folders to watch besides the project's. |
+| `debounce: Int` | 200 | Milliseconds to wait for more changes before reloading. |
+| `loadTimeout: Int` | 120 | Seconds loading and analyzing the project may take. |
+| `stopTimeout: Int` | 5000 | Milliseconds a replaced worker gets to stop before it's killed. |
+
+The `workspace/executeCommand` request with the `alusus.reload` command reloads too, whatever the options.
+
+## Editor Settings
+
+The editor's LSP client starts `alusus-lsp` for `.alusus` and `.أسس` files, optionally with the workspace folder and
+the entry file. For example, in Neovim (0.11 or later):
+
+```lua
+vim.filetype.add({ extension = { alusus = 'alusus', ['أسس'] = 'alusus' } })
+vim.lsp.config('alusus', {
+  cmd = { 'alusus-lsp' },
+  filetypes = { 'alusus' },
+  root_markers = { '.apm', '.git' },
+})
+vim.lsp.enable('alusus')
+```
+
+And in Helix's `languages.toml`:
+
+```toml
+[language-server.alusus]
+command = "alusus-lsp"
+
+[[language]]
+name = "alusus"
+scope = "source.alusus"
+file-types = ["alusus", "أسس"]
+roots = [".apm", ".git"]
+language-servers = ["alusus"]
+```
 
 ## Design
 
 ### Processes
 
-The server is made of two kinds of processes:
+The process management is done by the `Alusus/Restarter` library. This library adds the editor connection and
+everything that understands LSP on top of it.
 
 * The **front** process talks to the editor. It keeps the text of the open documents and forwards requests, but holds
-  no project state.
-* A **worker** process loads the project and answers requests about it. The front forks a new worker whenever the
-  project needs to be loaded: at startup, when a source file is saved, and when watched files change.
+  no project state. It stays between the editor and the workers, rather than letting one talk to the editor directly,
+  because the editor connection has to outlive every load.
+* For each load, Restarter forks a **worker** from the front process, in which `Restarter.start` returns. The worker
+  loads the project and analyzes it, then calls `Restarter.ready()`, which waits for the previous worker to stop.
+  Then it reports the project's diagnostics, and answers the requests the front process forwards to it.
 
-The previous worker keeps answering requests while the new one loads. Once the new worker is ready, the front makes it
-the active worker and stops the old one. This avoids having to remove a previous load from the compiler's state, which
-would mean removing JIT code, AST nodes, global variables, and template instances.
+The front process starts a new load once the editor has initialized, when a source file is saved, when watched files
+change, and on the `alusus.reload` command. The previous worker keeps answering requests while the new one loads and
+analyzes the project, and is stopped once the new one is ready. Its unanswered requests are sent to the new worker.
+
+This avoids having to remove a previous load from the compiler's state, which would mean removing JIT code, AST
+nodes, global variables, and template instances. It also keeps the server answering when a load fails: the project's
+preprocess code runs while it's analyzed, and can crash or hang.
 
 ```
-editor ──stdin/stdout── front process ──pipe pair── active worker
-                                       └─pipe pair── loading worker (during a reload)
+editor ──stdio── front process ──channel── running worker
+                               └─channel── new worker (loading, during a reload)
 ```
 
-Requests that arrive before the first worker is ready are queued until it is.
+Requests that arrive while no worker is running, e.g. before the first one is ready, are queued until one is.
 
 ### Loading a Project
 
-A worker loads the project in these steps:
+The worker loads the project in these steps:
 
 1. **Import the entry file.** A root execution filter, set with `Core.setRootExecutionFilter`, stops the project's own
    code from running. In user files, only the statements that import other files run, so the project's dependencies
@@ -101,18 +181,19 @@ A worker loads the project in these steps:
 
 The notices emitted during loading, received through `Core.addNoticeListener`, become the project's diagnostics.
 
-User files are the files under the workspace folder, except the ones under `<workspace>/.apm/`. Everything else is a
-library file. The server changes its working folder to the workspace folder, since apm looks for `.apm` in the
-working folder.
+User files are Restarter's project files: the files under the workspace folder, except the ones under
+`<workspace>/.apm/` and the excluded folders. The files imported before the server was started, such as a script that
+starts it, aren't user files either. Everything else is a library file. The server changes its working
+folder to the workspace folder, since apm looks for `.apm` in the working folder.
 
 ### Preloading Libraries
 
-After the first load, the worker sends the front the list of library files the project imported, and the front imports
-them into itself. Since every later worker is forked from the front, it starts with those libraries already parsed,
-preprocessed, and compiled, and importing them again is skipped. Only the user files get processed on a reload.
+After a load, Restarter imports the library files that the project imported into the front process. Since every
+later worker is forked from the front, it starts with those libraries already parsed, preprocessed, and compiled, and
+importing them again is skipped. Only the user files get processed on a reload.
 
 Changes to library files therefore aren't picked up until the server restarts, and a library the project stops using
-stays loaded. `--no-preload` disables preloading.
+stays loaded. `--no-preload` (or the `preload` option) disables preloading.
 
 ### Forking
 
@@ -123,44 +204,49 @@ created before any code runs.
 
 ### Communication
 
-The editor and the front talk LSP: JSON-RPC messages, each preceded by a `Content-Length` header. The front and each
-worker use the same framing over a pair of pipes:
+The editor and the front talk LSP: JSON-RPC messages, each preceded by a `Content-Length` header. The front and the
+running worker talk over Restarter's channel, as Restarter's data messages:
 
-* The front forwards `hover`, `definition`, `completion`, and `documentSymbol` requests to the active worker, and sends
-  the responses back to the editor unchanged. Completion requests also carry the text of the current line before the
-  cursor, taken from the editor's unsaved copy of the document.
-* A worker sends a single `alusus/workerReady` notification when it finishes loading, carrying the project's
-  diagnostics and the list of its library files, then answers requests one at a time.
+* The front forwards `hover`, `definition`, `completion`, and `documentSymbol` requests to the running worker, and
+  sends the responses back to the editor unchanged. Completion requests also carry the text of the current line before
+  the cursor, taken from the editor's unsaved copy of the document.
+* Once running, a worker sends an `alusus/workerReady` notification, whose parameters hold the project's diagnostics.
+  Then it answers requests one at a time.
 
 ### Failures
 
-* If loading crashes, or takes longer than 120 seconds, the editor gets a "failed to load" diagnostic and the previous
-  worker keeps answering requests. Body checking happens before the worker reports that it's ready, so a crash there
-  is a failed load, not a crash of the active worker.
-* If the active worker exits, its pending requests get an error response and the project is loaded again.
-* Workers are killed when the front exits (on Linux, through `PR_SET_PDEATHSIG`), and exit if writing to the front
-  fails.
+* If loading or analyzing the project crashes, or takes longer than `loadTimeout`, the editor gets a "failed to load"
+  diagnostic at the top of the entry file, and the previous worker keeps answering requests. Restarter's
+  `keepAppOnFailure` option keeps it running.
+* A missing entry file is a failed load too.
+* If the running worker exits, its pending requests get an error response, the editor gets a diagnostic at the top of
+  the entry file, and the project is loaded again.
+* A change to the files of a script that starts the server only takes effect when the server is restarted, since
+  they're loaded once in the front process.
+* Workers are killed when the front exits (on Linux, through `PR_SET_PDEATHSIG`).
 
 ## Limitations
 
 * Analysis uses the saved files. Unsaved changes are only used for the current line when completing.
 * Library changes need a server restart (see [Preloading Libraries](#preloading-libraries)).
+* The server loads its own copies of the `Restarter`, `Posix` and `Json` packages. A project that imports different
+  copies of these packages (from its own `.apm` folder) gets them imported twice. A server script in the project
+  doesn't have this problem, since it uses the project's copies.
 * No Windows support.
 
 ## Project Layout
 
-* `alusus-lsp`: The launcher script.
-* `alusus_lsp.alusus`: The entry file, which imports the rest and starts the server.
-* `Sources/Server.alusus`: The front process: editor messages, workers, and preloading.
-* `Sources/Worker.alusus`: The worker's main loop.
-* `Sources/Analysis.alusus`: Loading a project, diagnostics, the index, and the request handlers.
-* `Sources/Common.alusus`: Shared state, path and string helpers, and the root execution filter.
-* `Sources/Keywords.alusus`: Translations of the language's keywords, for declarations in localized languages.
-* `Sources/Transport.alusus`: Reading and writing framed messages.
-* `Tests/`: Tests of the analysis code.
-
-The server depends on the `Posix` library for processes, pipes, and signals, and on the `Json` library for
-messages.
+* `LanguageServer.alusus`: The library's entry file, which imports the rest.
+* `alusus-lsp`: The launcher script of the server.
+* `alusus_lsp.alusus`: The server's entry file, which reads the command line arguments into the options.
+* `Sources/server.alusus`: The front process: editor messages, documents, and forwarding requests to the running
+  worker.
+* `Sources/worker.alusus`: The worker: loading the project, then its main loop.
+* `Sources/analysis.alusus`: Loading a project, diagnostics, the index, and the request handlers.
+* `Sources/common.alusus`: Shared state, path and string helpers, and the root execution filter.
+* `Sources/keywords.alusus`: Translations of the language's keywords, for declarations in localized languages.
+* `Sources/Transport.alusus`: Reading and writing the editor's messages.
+* `Tests/`: Tests of the analysis code and of the server.
 
 ## Tests
 
@@ -169,10 +255,22 @@ the responses to requests against `Tests/lsp_analysis_test.alusus.output`. It do
 forking.
 
 ```
-alusus --opt jitCompileThread=0 Tests/lsp_analysis_test.alusus 2>&1 | sed "s#$PWD/Tests/lsp_project/##" \
+LANGUAGE=en alusus --opt jitCompileThread=0 Tests/lsp_analysis_test.alusus 2>&1 | sed "s#$PWD/Tests/lsp_project/##" \
   | diff Tests/lsp_analysis_test.alusus.output -
 ```
 
-Run it from the repo's root folder, where apm finds the server's packages in `.apm`. The `sed` command removes the
-absolute paths from the printed notices, so the output can be compared with the expected output. The files in `lsp_project/` have `-ignore` in their names so that test runners that run every `.alusus` file in
-a folder skip them.
+The `sed` command removes the absolute paths from the printed notices, so the output can be compared with the
+expected output. The files in `lsp_project/` have `-ignore` in their names so that test runners that run every
+`.alusus` file in a folder skip them.
+
+`Tests/lsp_server_test.alusus` starts the server on `Tests/server_project/` over stdio, as an editor would, and checks
+diagnostics, hover, reloading on save and on the reload command, a load whose preprocess code crashes and one whose
+preprocess code hangs (the previous worker keeps answering), a request sent during a reload, the running worker
+crashing, and exiting. It changes `Tests/server_project/main-ignore.alusus` while it runs, and restores it at the end.
+The server's log goes to `Tests/server_project/.server.log`.
+
+```
+alusus --opt jitCompileThread=0 Tests/lsp_server_test.alusus 2>&1 | diff Tests/lsp_server_test.alusus.output -
+```
+
+Run both from the repo's root folder, where apm finds the server's packages in `.apm`.
