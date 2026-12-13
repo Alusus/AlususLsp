@@ -1,4 +1,4 @@
-# Alusus Language Server (`Alusus/LanguageServer`)
+# Alusus Language Server (`Alusus/AlususLsp`)
 
 A [Language Server Protocol](https://microsoft.github.io/language-server-protocol/) server for Alusus projects. It
 gives editors that support LSP the following features for Alusus code:
@@ -36,10 +36,8 @@ itself, running its preprocessing as a normal build would, but without running t
 
 ## Requirements
 
-* Alusus 1.0.0 or later. The server uses compiler APIs added in that version (`Core.setRootExecutionFilter`,
-  `Core.addNoticeListener`, `Spp.buildMgr.checkElements`, and others).
+* Alusus 1.0.0 or later.
 * Linux. The server uses `fork`, so it doesn't run on Windows, and the Posix library it uses targets Linux.
-* The `Alusus/Restarter`, `Alusus/Posix` and `Alusus/Json` packages.
 
 ## Running the Server
 
@@ -64,24 +62,24 @@ The server writes its logs to standard error, which most editors show in the ser
 
 ## Starting from a Script
 
-`alusus_lsp.alusus` starts the server through the `Alusus/LanguageServer` package, which a script can use too, e.g. a
+`alusus_lsp.alusus` starts the server through the `Alusus/AlususLsp` package, which a script can use too, e.g. a
 project's own `lsp.alusus` that the editor starts instead of `alusus-lsp`:
 
 ```
 import "Apm";
-Apm.importPackage("Alusus/LanguageServer@0.1");
+Apm.importPackage("Alusus/AlususLsp@0.1");
 
 func startLanguageServer {
-    def options: LanguageServer.Options;
+    def options: AlususLsp.Options;
     options.mainFile = "app.alusus";
     options.projectDir = ".";
-    LanguageServer.start(options);
+    AlususLsp.start(options);
 }
 
 startLanguageServer();
 ```
 
-`LanguageServer.start` doesn't return. The server exits when the editor exits, or on `SIGTERM` or `SIGINT`. If the
+`AlususLsp.start` doesn't return. The server exits when the editor exits, or on `SIGTERM` or `SIGINT`. If the
 script wasn't started with `--opt jitCompileThread=0`, it's restarted with that option first, which runs the
 statements before `start` again.
 
@@ -236,7 +234,7 @@ running worker talk over Restarter's channel, as Restarter's data messages:
 
 ## Project Layout
 
-* `LanguageServer.alusus`: The library's entry file, which imports the rest.
+* `AlususLsp.alusus`: The library's entry file, which imports the rest.
 * `alusus-lsp`: The launcher script of the server.
 * `alusus_lsp.alusus`: The server's entry file, which reads the command line arguments into the options.
 * `Sources/server.alusus`: The front process: editor messages, documents, and forwarding requests to the running
@@ -270,7 +268,7 @@ crashing, and exiting. It changes `Tests/server_project/main-ignore.alusus` whil
 The server's log goes to `Tests/server_project/.server.log`.
 
 ```
-alusus --opt jitCompileThread=0 Tests/lsp_server_test.alusus 2>&1 | diff Tests/lsp_server_test.alusus.output -
+LANGUAGE=en alusus --opt jitCompileThread=0 Tests/lsp_server_test.alusus 2>&1 | diff Tests/lsp_server_test.alusus.output -
 ```
 
 Run both from the repo's root folder, where apm finds the server's packages in `.apm`.

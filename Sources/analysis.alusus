@@ -11,7 +11,7 @@
  */
 //==============================================================================
 
-@merge module LanguageServer {
+@merge module AlususLsp {
     var rootScope: ptr[Node];
 
     //==========================================================================
@@ -330,7 +330,7 @@
     // Prepares the compiler for loading the project. It runs in the worker, before it imports the entry file. The root
     // execution filter stops the project's own code from running.
     func prepareLoad() {
-        rootScope = LanguageServer~ast.owner.owner~ptr;
+        rootScope = AlususLsp~ast.owner.owner~ptr;
         Core.addNoticeListener(collectNotice~ptr);
         Core.setRootExecutionFilter(filterRootElement~ptr);
         initKeywordTranslations();

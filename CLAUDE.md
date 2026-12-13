@@ -10,7 +10,7 @@ See README.md for the design. These are notes that don't belong in the official 
   `/سرمد/مشاريع/لـغة_الأسس/مـكتبات_خارجية/جـيسون`. Restarter and Posix aren't published yet, and Json has changes that
   aren't published yet. Apm looks for `.apm` in the current directory, so run the server and the tests from this repo's
   root.
-* This repo is the `Alusus/LanguageServer` library. It's outside `مـكتبات_خارجية`, where the other libraries are, for
+* This repo is the `Alusus/AlususLsp` library. It's outside `مـكتبات_خارجية`, where the other libraries are, for
   now.
 * The compiler APIs the server needs aren't in a released Alusus yet, so the server has to run against a development
   build of the compiler from the Alusus repo (`/سرمد/مشاريع/لـغة_الأسس/الـأسس`).

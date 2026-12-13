@@ -11,7 +11,7 @@
  */
 //==============================================================================
 
-@merge module LanguageServer {
+@merge module AlususLsp {
     module Transport {
         def HEADER_SEPARATOR: "\r\n\r\n";
         def CONTENT_LENGTH: "content-length:";

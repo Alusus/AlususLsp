@@ -9,7 +9,7 @@
  */
 //==============================================================================
 
-@merge module LanguageServer {
+@merge module AlususLsp {
     class CompletionCollector {
         // A JSON array, set by the user of the collector.
         var items: Json;

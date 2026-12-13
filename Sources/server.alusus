@@ -12,7 +12,7 @@
  */
 //==============================================================================
 
-@merge module LanguageServer {
+@merge module AlususLsp {
     class Options {
         // The project's main file. A relative path is relative to `projectDir`. If empty, the first source file the
         // editor opens is used.

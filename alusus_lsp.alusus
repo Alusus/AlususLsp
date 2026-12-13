@@ -2,7 +2,7 @@
  * @file alusus_lsp.alusus
  * The Alusus language server, which the editor starts. It analyzes the project without running it.
  *
- *     alusus-lsp [<workspace folder> [<entry file>]] [--no-preload] [--watch] [--load-timeout <seconds>]
+ *   alusus alusus_lsp.alusus [<workspace folder> [<entry file>]] [--no-preload] [--watch] [--load-timeout <seconds>]
  *
  * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
  *
@@ -12,13 +12,9 @@
  */
 //==============================================================================
 
-import "Srl/String";
-import "Srl/Array";
-import "LanguageServer";
+import "AlususLsp";
 
-module AlususLspScript {
-    use Srl;
-
+@merge module AlususLsp {
     func getProcessArg(index: Int): CharsPtr {
         return Process.args~cnt(index)~cast[CharsPtr];
     }
@@ -45,7 +41,7 @@ module AlususLspScript {
 
     func main() {
         var args: Array[String] = getScriptArgs();
-        var options: LanguageServer.Options;
+        var options: Options;
         for i: ArchInt = 0, i < args.getLength(), ++i {
             if args(i) == "--no-preload" {
                 options.preload = false;
@@ -60,10 +56,10 @@ module AlususLspScript {
             }
         }
         // Doesn't return.
-        LanguageServer.start(options);
+        start(options);
     }
 }
 
 // Not a root variable initialized with `main()`: workers are forked inside this call, and building code in a worker
 // would run that initializer again.
-AlususLspScript.main();
+AlususLsp.main();

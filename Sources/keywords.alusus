@@ -10,7 +10,7 @@
  */
 //==============================================================================
 
-@merge module LanguageServer {
+@merge module AlususLsp {
     // The translations, keyed by the language and the keyword's English form, e.g. `ar:class`. The compiler accepts
     // some keywords in more than one form; each is translated to its preferred form. Punctuation that differs between
     // languages is included too.

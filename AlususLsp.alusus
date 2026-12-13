@@ -1,5 +1,5 @@
 /**
- * @file LanguageServer.alusus
+ * @file AlususLsp.alusus
  * The Alusus language server. `alusus_lsp.alusus` starts it with the options from its command line.
  *
  * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
@@ -22,7 +22,7 @@ Apm.importPackage("Alusus/Json@0.3");
 Apm.importPackage("Alusus/Posix@0.1");
 Apm.importPackage("Alusus/Restarter@0.1");
 
-@merge module LanguageServer {
+@merge module AlususLsp {
     use Srl;
     use Core.Basic;
     use Core.Ast;

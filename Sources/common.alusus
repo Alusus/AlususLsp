@@ -10,7 +10,7 @@
  */
 //==============================================================================
 
-@merge module LanguageServer {
+@merge module AlususLsp {
     // The files imported before the server was started, such as the script that started it. They aren't user files,
     // even if they're in the project's folder.
     def launcherFiles: Array[String];

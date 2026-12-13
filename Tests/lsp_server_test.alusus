@@ -2,7 +2,7 @@ import "Srl/Console";
 import "Srl/String";
 import "Srl/System";
 import "Srl/Fs";
-import "../LanguageServer";
+import "../AlususLsp";
 use Srl;
 
 // Tests the server over stdio, as an editor starts it: reloading on save, a load that crashes and one that hangs
@@ -19,7 +19,7 @@ module LspServerTest {
     def serverPid: Int[32];
     def inFd: Int[32];
     def outFd: Int[32];
-    def reader: LanguageServer.Transport.Reader;
+    def reader: AlususLsp.Transport.Reader;
     def nextId: Int;
 
     func yesNo(value: Bool): CharsPtr {
@@ -102,7 +102,7 @@ module LspServerTest {
         }
         message.set("method", Json.makeString(method));
         message.set("params", params);
-        LanguageServer.Transport.send(outFd, message);
+        AlususLsp.Transport.send(outFd, message);
         return id;
     }
 
@@ -178,10 +178,10 @@ module LspServerTest {
 
     func makeDocumentParams(line: Int, character: Int): Json {
         var document: Json = Json.makeObject();
-        document.set("uri", Json.makeString(LanguageServer.pathToUri(mainFile).buf));
+        document.set("uri", Json.makeString(AlususLsp.pathToUri(mainFile).buf));
         var params: Json = Json.makeObject();
         params.set("textDocument", document);
-        if line >= 0 params.set("position", LanguageServer.makePosition(line, character));
+        if line >= 0 params.set("position", AlususLsp.makePosition(line, character));
         return params;
     }
 
@@ -224,7 +224,7 @@ module LspServerTest {
         startServer();
 
         var params: Json = Json.makeObject();
-        params.set("rootUri", Json.makeString(LanguageServer.pathToUri(projectDir).buf));
+        params.set("rootUri", Json.makeString(AlususLsp.pathToUri(projectDir).buf));
         params.set("capabilities", Json.makeObject());
         def message: Json;
         Console.print("Initialized: %s\n", yesNo(waitForResponse(request("initialize", params), message)));

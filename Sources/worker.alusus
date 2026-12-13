@@ -12,7 +12,7 @@
  */
 //==============================================================================
 
-@merge module LanguageServer {
+@merge module AlususLsp {
     // The notification a worker sends once it's running, with the project's diagnostics.
     def WORKER_READY_METHOD: "alusus/workerReady";
 
