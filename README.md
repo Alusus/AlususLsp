@@ -274,3 +274,9 @@ alusus --opt jitCompileThread=0 Tests/lsp_server_test.alusus 2>&1 | diff Tests/l
 ```
 
 Run both from the repo's root folder, where apm finds the server's packages in `.apm`.
+
+## License
+
+Copyright (C) 2026 Sarmad Khalid Abdullah
+
+This project is licensed under the Alusus Public License, Version 1.0. See the `LICENSE.txt` for details.
