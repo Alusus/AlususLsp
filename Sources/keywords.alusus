@@ -35,6 +35,7 @@
         addKeywordTranslation(ar, "use", "استخدم");
         addKeywordTranslation(ar, "import", "اشمل");
         addKeywordTranslation(ar, "localization", "ترجمة");
+        addKeywordTranslation(ar, "within", "ضمن");
         addKeywordTranslation(ar, "preprocess", "تمهيد");
         addKeywordTranslation(ar, "this", "هذا");
         addKeywordTranslation(ar, "this_type", "هذا_الصنف");
@@ -68,6 +69,7 @@
         addKeywordTranslation(ar, "shared", "مشترك");
         addKeywordTranslation(ar, "injection", "حقنة");
         addKeywordTranslation(ar, "no_bind", "دون_ربط");
+        addKeywordTranslation(ar, "not_injected", "لا_يحقن");
         // Punctuation.
         addKeywordTranslation(ar, ",", "،");
         addKeywordTranslation(ar, ";", "؛");

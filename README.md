@@ -67,7 +67,7 @@ project's own `lsp.alusus` that the editor starts instead of `alusus-lsp`:
 
 ```
 import "Apm";
-Apm.importPackage("Alusus/AlususLsp@0.1");
+Apm.importPackage("Alusus/AlususLsp@1.0");
 
 func startLanguageServer {
     def options: AlususLsp.Options;
@@ -184,6 +184,11 @@ User files are Restarter's project files: the files under the workspace folder, 
 starts it, aren't user files either. Everything else is a library file. The server changes its working
 folder to the workspace folder, since apm looks for `.apm` in the working folder.
 
+The compiler itself looks imports up in the folder it was started from, which isn't the workspace folder. `alusus-lsp`
+adds `/proc/self/cwd` to `ALUSUS_LIBS`, a path that always refers to the current working folder, so the packages that
+the project's libraries import from `.apm` are found, including when the libraries are preloaded. A script that starts
+the server needs the same if it isn't started from the project's folder.
+
 ### Preloading Libraries
 
 After a load, Restarter imports the library files that the project imported into the front process. Since every
@@ -261,6 +266,15 @@ The `sed` command removes the absolute paths from the printed notices, so the ou
 expected output. The files in `lsp_project/` have `-ignore` in their names so that test runners that run every
 `.alusus` file in a folder skip them.
 
+`Tests/lsp_definitions_only_test.alusus` loads the project in `Tests/definitions_only_project/` the same way. Its entry
+file has no root statement after its imports, like a library opened as the project, and the test checks that its macro
+calls get expanded, so it has no diagnostics.
+
+```
+LANGUAGE=en alusus --opt jitCompileThread=0 Tests/lsp_definitions_only_test.alusus 2>&1 \
+  | diff Tests/lsp_definitions_only_test.alusus.output -
+```
+
 `Tests/lsp_server_test.alusus` starts the server on `Tests/server_project/` over stdio, as an editor would, and checks
 diagnostics, hover, reloading on save and on the reload command, a load whose preprocess code crashes and one whose
 preprocess code hangs (the previous worker keeps answering), a request sent during a reload, the running worker
@@ -271,7 +285,7 @@ The server's log goes to `Tests/server_project/.server.log`.
 LANGUAGE=en alusus --opt jitCompileThread=0 Tests/lsp_server_test.alusus 2>&1 | diff Tests/lsp_server_test.alusus.output -
 ```
 
-Run both from the repo's root folder, where apm finds the server's packages in `.apm`.
+Run them from the repo's root folder, where apm finds the server's packages in `.apm`.
 
 ## License
 

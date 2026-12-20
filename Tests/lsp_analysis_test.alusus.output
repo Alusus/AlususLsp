@@ -38,7 +38,7 @@ hover localization target: {"contents":{"kind":"markdown","value":"```alusus\ncl
 definition localization name: [{"uri":"<workspace>/shapes-ignore.alusus","range":{"start":{"line":4,"character":21},"end":{"line":4,"character":24}}}]
 hover localized string function: {"contents":{"kind":"markdown","value":"```alusus\nعملية هذا.قطع(separator: مؤشر[مصفوفة[T]]): مـصفوفة[قـالب_نص[T]]\n```\nfunction `مـتم.قـالب_نص.قطع`\n\nOther names: `split`"}}
 completion localized نص.قط: [{"label":"قطع","kind":2,"detail":"عملية هذا.قطع(separator: مؤشر[مصفوفة[T]]): مـصفوفة[قـالب_نص[T]]"}]
-completion String.parse: [{"label":"parseInt","kind":2,"detail":"func parseInt (chars: ptr[array[Char]]): Int[64]"},{"label":"parseFloat","kind":2,"detail":"func parseFloat (chars: ptr[array[Char]]): Float[64]"},{"label":"parseHexDigit","kind":2,"detail":"func parseHexDigit(letter: Char): Int"}]
+completion String.parse: [{"label":"parseInt","kind":2,"detail":"func parseInt (chars: CharsPtr): Int[64]"},{"label":"parseFloat","kind":2,"detail":"func parseFloat (chars: CharsPtr): Float[64]"},{"label":"parseHexDigit","kind":2,"detail":"func parseHexDigit(letter: Char): Int"}]
 completion localized type: [{"label":"العدد","kind":5,"detail":"@مشترك متغير العدد: صـحيح"},{"label":"الأصل","kind":2,"detail":"دالة الأصل(): صـحيح"}]
 completion type: [{"label":"count","kind":5,"detail":"@shared def count: Int"},{"label":"origin","kind":2,"detail":"func origin(): Int"}]
 completion هذا.: [{"label":"س","kind":5,"detail":"متغير س: صـحيح"},{"label":"مجموع","kind":2,"detail":"عملية هذا.مجموع(): صـحيح"}]

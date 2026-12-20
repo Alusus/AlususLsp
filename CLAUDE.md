@@ -4,8 +4,8 @@ See README.md for the design. These are notes that don't belong in the official 
 
 ## Temporary State
 
-* The `Restarter`, `Posix` and `Json` libraries are imported through apm, with `.apm/Alusus/Restarter@0.1`,
-  `.apm/Alusus/Posix@0.1` and `.apm/Alusus/Json@0.3` symlinked to the local checkouts at
+* The `Restarter`, `Posix` and `Json` libraries are imported through apm, with `.apm/Alusus/Restarter@1.0`,
+  `.apm/Alusus/Posix@1.0` and `.apm/Alusus/Json@1.0` symlinked to the local checkouts at
   `/سرمد/مشاريع/لـغة_الأسس/مـكتبات_خارجية/مـعيد_تشغيل`, `/سرمد/مشاريع/لـغة_الأسس/مـكتبات_خارجية/بـوسكس` and
   `/سرمد/مشاريع/لـغة_الأسس/مـكتبات_خارجية/جـيسون`. Restarter and Posix aren't published yet, and Json has changes that
   aren't published yet. Apm looks for `.apm` in the current directory, so run the server and the tests from this repo's

@@ -1,0 +1,12 @@
+import "Srl/String";
+
+// This entry file has no root statement after its imports, like a library opened as the project, so nothing runs
+// that would preprocess the root. The macro call below must still be expanded before the module is checked.
+
+module Paths {
+    var dir: Srl.String = getThisSourceDirectory[];
+
+    func getDir (): Srl.String {
+        return dir;
+    }
+}

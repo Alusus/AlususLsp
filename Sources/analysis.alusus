@@ -24,10 +24,10 @@
         var locations: Array[SourceLocationInfo];
     }
 
-    var collectedNotices: Array[SrdRef[CollectedNotice]];
+    var collectedNotices: Array[SRef[CollectedNotice]];
 
     func collectNotice(notice: ref[Core.Notices.Notice]) {
-        var collected: SrdRef[CollectedNotice] = SrdRef[CollectedNotice].construct();
+        var collected: SRef[CollectedNotice] = SRef[CollectedNotice].construct();
         collected.code = notice.getCode();
         collected.severity = notice.getSeverity();
         collected.description = notice.getDescription();
@@ -42,12 +42,12 @@
         var lines: Array[String];
     }
 
-    var sourceFiles: Map[String, SrdRef[SourceFile]];
+    var sourceFiles: Map[String, SRef[SourceFile]];
 
     func getSourceFile(path: ref[String]): ref[SourceFile] {
         var index = sourceFiles.findPos(path);
         if index != -1 return sourceFiles.valAt(index).obj;
-        var file = SrdRef[SourceFile].construct();
+        var file = SRef[SourceFile].construct();
         if Fs.exists(path.buf) {
             var content = Fs.readFile(path.buf);
             file.lines = content.split("\n");
@@ -118,12 +118,12 @@
         var entries: Array[IndexEntry];
     }
 
-    var fileIndexes: Map[String, SrdRef[FileIndex]];
+    var fileIndexes: Map[String, SRef[FileIndex]];
 
     func getFileIndex(path: ref[String]): ref[FileIndex] {
         var index: ArchInt = fileIndexes.findPos(path);
         if index != -1 return fileIndexes.valAt(index).obj;
-        var fileIndex: SrdRef[FileIndex] = SrdRef[FileIndex].construct();
+        var fileIndex: SRef[FileIndex] = SRef[FileIndex].construct();
         fileIndexes.set(path, fileIndex);
         return fileIndex.obj;
     }
@@ -321,7 +321,7 @@
     // functions and modules, and the root statements that the root execution filter stopped from running.
     func checkUserCode() {
         def elements: Array[ref[Node]];
-        collectUserCode(rootScope~cnt, elements);
+        collectUserCode(Root~ast, elements);
         def i: ArchInt;
         for i = 0, i < skippedRootStatements.getLength(), ++i elements.add(skippedRootStatements(i));
         if elements.getLength() > 0 Spp.buildMgr.checkElements(elements);
@@ -336,11 +336,14 @@
         initKeywordTranslations();
     }
 
-    // Analyzes the loaded project. It runs in the worker.
+    // Analyzes the loaded project. It runs in the worker. The root is preprocessed first, since the compiler only does
+    // that when a root statement runs, and the entry file may have none after its imports, which would leave the macro
+    // calls in the last imported files unexpanded.
     func analyzeProject() {
-        preprocessUserBodies(rootScope~cnt);
+        Spp.astMgr.preprocessElement(Root~ast);
+        preprocessUserBodies(Root~ast);
         checkUserCode();
-        indexTree(rootScope~cnt);
+        indexTree(Root~ast);
     }
 
     //==========================================================================
@@ -1196,7 +1199,7 @@
         var result: Array[ref[Node]];
         if localization.owner~ptr == 0 return result;
         var target: ref[String](localization.target.value);
-        var identifier: SrdRef[Identifier] = Identifier.create(target.buf);
+        var identifier: SRef[Identifier] = Identifier.create(target.buf);
         var found: Array[ref[Node]] = Spp.astMgr.findElements(
             identifier.obj, localization.owner, Spp.SeekerFlags.SKIP_OWNERS | Spp.SeekerFlags.SKIP_USES
         );
@@ -1278,7 +1281,7 @@
         var subject: ref[Node](definition.subject);
         if subject~ptr == 0 return false;
         if isVariableDefinition(definition) {
-            var shared: ref[SrdRef[Node]](definition.getMetadata("shared"));
+            var shared: ref[SRef[Node]](definition.getMetadata("shared"));
             return shared~ptr == 0 || shared.isNull();
         }
         if isDerivedFrom[subject, Spp.Ast.Function] {
@@ -1322,7 +1325,7 @@
 
     // Returns the modules, types, or variables' types that a name refers to, from the given scope node.
     func findNamed(scope: ref[Node], name: ref[String], isMember: Bool): Array[ref[Node]] {
-        var identifier: SrdRef[Identifier] = Identifier.create(name.buf);
+        var identifier: SRef[Identifier] = Identifier.create(name.buf);
         if isMember return findMembers(scope, identifier.obj, 0);
         return Spp.astMgr.findElements(identifier.obj, scope, 0);
     }
@@ -1350,7 +1353,7 @@
         collector.items = Json.makeArray();
         parseCompletionPrefix(linePrefix, qualifiers, collector.prefix);
 
-        var anchor: ref[Node](rootScope~cnt);
+        var anchor: ref[Node](Root~ast);
         var entry: IndexEntry;
         if findEntryBefore(path, line, column, entry) anchor~no_deref = entry.node~cnt;
 

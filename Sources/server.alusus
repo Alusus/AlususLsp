@@ -173,7 +173,7 @@
     // Workers
 
     func forwardRequest(message: ref[Json]) {
-        var worker: SrdRef[Restarter.ManagedProcess] = Restarter.getCurrentApp();
+        var worker: SRef[Restarter.ManagedProcess] = Restarter.getCurrentApp();
         if worker.isNull() || worker.stopping {
             if getEntryFile().getLength() > 0 && Restarter.isLoading() {
                 queuedRequests.add(message);

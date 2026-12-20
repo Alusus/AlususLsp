@@ -1,0 +1,24 @@
+import "Srl/Console";
+import "Srl/String";
+import "../AlususLsp";
+use Srl;
+
+// Tests analyzing a project whose entry file has no root statement after its imports, like a library opened as the
+// project. The project is in the definitions_only_project folder. No root statement preprocesses the root in this
+// case, so the analysis has to, or the macro calls in the entry file stay unexpanded and get false diagnostics.
+
+module LspDefinitionsOnlyTest {
+    func run {
+        Restarter.setProjectDir(
+            Spp.astMgr.getSourceDirectoryForElement(LspDefinitionsOnlyTest~ast) + "definitions_only_project/"
+        );
+        AlususLsp.setEntryFile(String("main-ignore.alusus"));
+        AlususLsp.prepareLoad();
+        Core.importFile(AlususLsp.getEntryFile().buf);
+        AlususLsp.analyzeProject();
+        Console.print("The project is loaded.\n");
+        var diagnostics: Json = AlususLsp.buildDiagnostics();
+        Console.print("diagnostics: %s\n", diagnostics.toString().buf);
+    }
+}
+LspDefinitionsOnlyTest.run();

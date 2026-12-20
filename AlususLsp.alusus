@@ -18,9 +18,9 @@ import "Srl/Fs";
 import "Srl/refs";
 import "compiler";
 import "Apm";
-Apm.importPackage("Alusus/Json@0.3");
-Apm.importPackage("Alusus/Posix@0.1");
-Apm.importPackage("Alusus/Restarter@0.1");
+Apm.importPackage("Alusus/Json@1.0");
+Apm.importPackage("Alusus/Posix@1.0");
+Apm.importPackage("Alusus/Restarter@1.0");
 
 @merge module AlususLsp {
     use Srl;
