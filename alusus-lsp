@@ -1,6 +1,8 @@
 #!/bin/sh
 # Starts the language server with the `alusus` in PATH.
 
+# Relative paths in the arguments are relative to the folder the script was started from.
+export ALUSUS_LSP_CALLER_DIR="$PWD"
 # Run from the folder of this script, where apm finds the local packages in `.apm`. readlink resolves symlinks to the
 # script, so it can be linked from somewhere in PATH.
 cd "$(dirname "$(readlink -f "$0")")" || exit 1

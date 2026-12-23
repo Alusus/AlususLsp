@@ -30,6 +30,7 @@ Apm.importPackage("Alusus/Restarter@1.0");
 
 import "Sources/server";
 import "Sources/worker";
+import "Sources/check";
 import "Sources/analysis";
 import "Sources/CompletionCollector";
 import "Sources/Transport";

@@ -1,0 +1,176 @@
+/**
+ * @file Sources/check.alusus
+ * The check mode of the language server: loads and analyzes the project once in this process, as a worker would,
+ * prints its diagnostics, and exits. It doesn't talk to an editor.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+@merge module AlususLsp {
+    def CheckExitCode: {
+        def OK: 0;
+        def ERRORS: 1;
+        def FAILED: 2;
+    };
+
+    // glibc's `on_exit`. `atexit` isn't an exported symbol, so it can't be called from JIT code.
+    @expname[on_exit] func registerExitHandler(handler: ptr[func (status: Int, arg: ptr)], arg: ptr): Int[32];
+    @expname[mkstemp] func makeTempFile(template: CharsPtr): Int[32];
+
+    // A file that holds what the compiler and the project print while loading, when it isn't sent to stderr. -1 if
+    // there's none.
+    var checkCaptureFd: Int = -1;
+    // Whether the project was loaded and analyzed. Until then, an exit means the load ended early, e.g. when apm
+    // can't find a package it imports, which calls `System.fail`.
+    var checkLoaded: Bool = false;
+
+    func writeFd(fd: Int, text: ref[String]) {
+        var written: ArchInt = 0;
+        while written < text.getLength() {
+            var count: ArchInt = Posix.write(
+                fd, text.buf~cnt(written)~ptr, (text.getLength() - written)~cast[ArchWord]
+            );
+            if count <= 0 return;
+            written += count;
+        }
+    }
+
+    func exitCheck(code: Int) {
+        Posix.flush(0);
+        Posix.exitNow(code);
+    }
+
+    // Copies what was captured while loading to stderr.
+    func printCapturedOutput() {
+        if checkCaptureFd == -1 return;
+        Posix.seek(checkCaptureFd, 0, Posix.SEEK_SET);
+        var buf: array[Char, 4096];
+        while true {
+            var count: ArchInt = Posix.read(checkCaptureFd, buf~ptr, 4096);
+            if count <= 0 break;
+            var written: ArchInt = 0;
+            while written < count {
+                var result: ArchInt = Posix.write(
+                    Posix.STDERR, buf(written)~ptr, (count - written)~cast[ArchWord]
+                );
+                if result <= 0 return;
+                written += result;
+            }
+        }
+    }
+
+    // Reports a load that exited before it finished, which would otherwise exit silently with whatever code it chose.
+    func onCheckExit(status: Int, arg: ptr) {
+        if checkLoaded return;
+        Posix.flush(0);
+        var message: String = String.format(
+            "alusus-lsp: Loading the project exited with code %i before the project was analyzed.", status
+        );
+        if checkCaptureFd != -1 message += " Its output:";
+        message += "\n";
+        writeFd(Posix.STDERR, message);
+        printCapturedOutput();
+        Posix.exitNow(CheckExitCode.FAILED);
+    }
+
+    func failCheck(message: CharsPtr) {
+        var text: String = String.format("alusus-lsp: %s\n", message);
+        writeFd(Posix.STDERR, text);
+        exitCheck(CheckExitCode.FAILED);
+    }
+
+    // Shows a path relative to the project's folder if it's in it.
+    func getDisplayPath(path: ref[String]): String {
+        if startsWith(path, Restarter.options.projectDir.buf) {
+            var dirLength: ArchInt = Restarter.options.projectDir.getLength();
+            return path.slice(dirLength, path.getLength() - dirLength);
+        }
+        return path;
+    }
+
+    func getSeverityName(severity: Int): CharsPtr {
+        if severity == 1 return "error";
+        if severity == 2 return "warning";
+        return "info";
+    }
+
+    // Loads and analyzes the project, prints its diagnostics to stdout, one per line, as
+    // `<file>:<line>:<column>: <severity>: <message> [<code>]`, and exits with 0 if there are no errors, 1 if there
+    // are, and 2 if the project couldn't be checked. The project's folder and entry file must be set in the options.
+    // What the compiler and the project's preprocess code print goes to stderr if `verbose` is set. Otherwise it's
+    // only shown if the load exits before it finishes, e.g. when apm can't find a package.
+    // Doesn't return.
+    func check(options: ref[Options], verbose: Bool) {
+        launcherFiles = Core.getImportedFiles();
+        if options.mainFile.getLength() == 0 || options.projectDir.getLength() == 0 {
+            failCheck("--check needs the project's entry file: alusus-lsp --check [<workspace folder>] <entry file>");
+        }
+        Restarter.options.libraryExtraDirs = options.libraryExtraDirs;
+        Restarter.setProjectDir(options.projectDir);
+        if !Fs.exists(Restarter.options.projectDir.buf) {
+            failCheck(String.format("The project folder wasn't found: %s", Restarter.options.projectDir.buf).buf);
+        }
+        // Local apm packages are looked up relative to the working folder.
+        Posix.chdir(Restarter.options.projectDir.buf);
+        setEntryFile(options.mainFile);
+        if !Fs.exists(getEntryFile().buf) {
+            failCheck(String.format("The entry file wasn't found: %s", getDisplayPath(getEntryFile()).buf).buf);
+        }
+
+        // Keep stdout for the diagnostics.
+        Posix.flush(0);
+        var outFd: Int = Posix.dup(Posix.STDOUT);
+        if verbose {
+            Posix.dup(Posix.STDERR, Posix.STDOUT);
+        } else {
+            // Kept in a file, to be shown if the load fails.
+            var template: array[Char, 64];
+            String.copy(template~ptr~cast[CharsPtr], "/tmp/alusus-lsp-check-XXXXXX");
+            checkCaptureFd = makeTempFile(template~ptr~cast[CharsPtr]);
+            if checkCaptureFd != -1 {
+                Posix.unlink(template~ptr~cast[CharsPtr]);
+                Posix.dup(checkCaptureFd, Posix.STDOUT);
+            } else {
+                var nullFd: Int = Posix.open("/dev/null", Posix.O_WRONLY);
+                if nullFd != -1 {
+                    Posix.dup(nullFd, Posix.STDOUT);
+                    Posix.close(nullFd);
+                }
+            }
+        }
+        registerExitHandler(onCheckExit~ptr, 0);
+
+        prepareLoad();
+        Core.importFile(getEntryFile().buf);
+        analyzeProject();
+        Posix.flush(0);
+        checkLoaded = true;
+
+        var diagnostics: Array[Diagnostic] = collectDiagnostics();
+        var errorCount: Int = 0;
+        var warningCount: Int = 0;
+        for i: ArchInt = 0, i < diagnostics.getLength(), ++i {
+            def diagnostic: ref[Diagnostic](diagnostics(i));
+            if diagnostic.severity == 1 {
+                ++errorCount;
+            } else if diagnostic.severity == 2 {
+                ++warningCount;
+            }
+            var line: String = String.format(
+                "%s:%i:%i: %s: %s [%s]\n", getDisplayPath(diagnostic.path).buf, diagnostic.line, diagnostic.column,
+                getSeverityName(diagnostic.severity), diagnostic.message.buf, diagnostic.code.buf
+            );
+            writeFd(outFd, line);
+        }
+        var summary: String = String.format("%i error(s), %i warning(s)\n", errorCount, warningCount);
+        writeFd(Posix.STDERR, summary);
+
+        if errorCount > 0 exitCheck(CheckExitCode.ERRORS);
+        exitCheck(CheckExitCode.OK);
+    }
+}

@@ -1,0 +1,17 @@
+errors:
+lsp_project/main-ignore.alusus:21:13: error: Parser syntax error. [CP1001]
+lsp_project/shapes-ignore.alusus:7:5: error: Unknown symbol. [SPPA1007]
+lsp_project/main-ignore.alusus:17:5: error: Unknown symbol. [SPPA1007]
+lsp_project/main-ignore.alusus:22:1: error: Provided arguments do not match signature. [SPPA1008]
+4 error(s), 0 warning(s)
+exit code: 1
+no errors:
+0 error(s), 0 warning(s)
+exit code: 0
+missing entry file:
+alusus-lsp: The entry file wasn't found: lsp_project/missing.alusus
+exit code: 2
+load exits early:
+alusus-lsp: Loading the project exited with code 3 before the project was analyzed. Its output:
+Error: Stopped while loading.
+exit code: 2

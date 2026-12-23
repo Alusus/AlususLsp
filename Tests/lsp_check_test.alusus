@@ -1,0 +1,34 @@
+import "Srl/Console";
+import "Srl/String";
+import "Srl/System";
+import "compiler";
+import "Apm";
+Apm.importPackage("Alusus/Posix@1.0");
+use Srl;
+
+// Tests the server's check mode (`--check`), which loads the project once, prints its diagnostics, and exits with a
+// code that tells whether it has errors. It starts the server with `alusus` from PATH, like lsp_server_test.
+
+module LspCheckTest {
+    func runCheck(label: CharsPtr, args: CharsPtr) {
+        var testsDir: String = Spp.astMgr.getSourceDirectoryForElement(LspCheckTest~ast);
+        Console.print("%s:\n", label);
+        Posix.flush(0);
+        // The folder the paths in the arguments are relative to, as `alusus-lsp` passes it.
+        var command: String = String.format(
+            "cd '%s..' && ALUSUS_LSP_CALLER_DIR='%s' alusus --opt jitCompileThread=0 alusus_lsp.alusus --check %s 2>&1",
+            testsDir.buf, testsDir.buf, args
+        );
+        var status: Int = System.exec(command.buf);
+        Console.print("exit code: %i\n", status >> 8);
+    }
+
+    func run {
+        runCheck("errors", "lsp_project/main-ignore.alusus");
+        runCheck("no errors", "definitions_only_project main-ignore.alusus");
+        runCheck("missing entry file", "lsp_project/missing.alusus");
+        runCheck("load exits early", "check_exit_project/main-ignore.alusus");
+    }
+}
+
+LspCheckTest.run();

@@ -1,0 +1,6 @@
+import "Srl/System";
+
+// Exits while the project is loaded, as apm does when it can't find a package.
+preprocess {
+    Srl.System.fail(3, "Stopped while loading.");
+}

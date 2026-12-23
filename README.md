@@ -55,10 +55,39 @@ alusus-lsp [<workspace folder> [<entry file>]] [--no-preload] [--watch] [--load-
 * **--load-timeout:** Seconds loading and analyzing the project may take before the load counts as hung. 120 by
   default.
 
+Relative paths are relative to the folder `alusus-lsp` was started from.
+
 `alusus-lsp` is a script that runs `alusus_lsp.alusus` with `alusus --opt jitCompileThread=0`, which the server needs
 (see [Forking](#forking)). If the server is started without that option, it restarts itself with it.
 
 The server writes its logs to standard error, which most editors show in the server's output log.
+
+## Checking a Project from the Command Line
+
+`--check` loads and analyzes the project once, as a worker would, prints its diagnostics, and exits, without an
+editor:
+
+```
+alusus-lsp --check [<workspace folder>] <entry file> [--verbose]
+```
+
+With only the entry file, the workspace folder is the current folder. As with the server, a relative entry file is
+relative to the workspace folder when both are given.
+
+Each diagnostic is printed to stdout on one line, with its path relative to the workspace folder:
+
+```
+main.alusus:17:5: error: Unknown symbol. [SPPA1007]
+```
+
+A count of the errors and warnings goes to stderr. The exit code is 0 if there are no errors, 1 if there are, and 2 if
+the project couldn't be checked: if the entry file is missing, or if loading the project exits before it's analyzed,
+as apm does when it can't find a package that the project imports. What the compiler and the project's preprocess
+code print goes to stderr with `--verbose`. Otherwise it's only shown when loading exits early.
+
+The diagnostics are the same ones the editor gets. The project's code doesn't run, but its preprocess code does, and
+it runs in the `alusus-lsp` process itself, not in a forked worker, so if that code crashes, the check crashes, and
+`--load-timeout` doesn't apply.
 
 ## Starting from a Script
 
@@ -245,6 +274,8 @@ running worker talk over Restarter's channel, as Restarter's data messages:
 * `Sources/server.alusus`: The front process: editor messages, documents, and forwarding requests to the running
   worker.
 * `Sources/worker.alusus`: The worker: loading the project, then its main loop.
+* `Sources/check.alusus`: The check mode (`--check`): loading the project once in-process and printing its
+  diagnostics.
 * `Sources/analysis.alusus`: Loading a project, diagnostics, the index, and the request handlers.
 * `Sources/common.alusus`: Shared state, path and string helpers, and the root execution filter.
 * `Sources/keywords.alusus`: Translations of the language's keywords, for declarations in localized languages.
@@ -283,6 +314,15 @@ The server's log goes to `Tests/server_project/.server.log`.
 
 ```
 LANGUAGE=en alusus --opt jitCompileThread=0 Tests/lsp_server_test.alusus 2>&1 | diff Tests/lsp_server_test.alusus.output -
+```
+
+`Tests/lsp_check_test.alusus` runs the server with `--check` on `Tests/lsp_project/` and
+`Tests/definitions_only_project/`, with an entry file that's missing, and on `Tests/check_exit_project/`, whose
+preprocess code exits while loading, and checks the printed diagnostics and the
+exit codes. It starts the server with `alusus` from `PATH`, too.
+
+```
+LANGUAGE=en alusus --opt jitCompileThread=0 Tests/lsp_check_test.alusus 2>&1 | diff Tests/lsp_check_test.alusus.output -
 ```
 
 Run them from the repo's root folder, where apm finds the server's packages in `.apm`.

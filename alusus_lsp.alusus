@@ -3,6 +3,7 @@
  * The Alusus language server, which the editor starts. It analyzes the project without running it.
  *
  *   alusus alusus_lsp.alusus [<workspace folder> [<entry file>]] [--no-preload] [--watch] [--load-timeout <seconds>]
+ *   alusus alusus_lsp.alusus --check [<workspace folder>] <entry file> [--verbose]
  *
  * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
  *
@@ -12,6 +13,7 @@
  */
 //==============================================================================
 
+import "Srl/System";
 import "AlususLsp";
 
 @merge module AlususLsp {
@@ -39,9 +41,28 @@ import "AlususLsp";
         return result;
     }
 
+    // The folder relative paths in the arguments are relative to. `alusus-lsp` passes the folder it was started from,
+    // since it changes its working folder.
+    func getCallerDir(): String {
+        var empty: String;
+        var dir: String;
+        var env: CharsPtr = System.getEnv("ALUSUS_LSP_CALLER_DIR");
+        if env != 0 {
+            dir = env;
+        } else {
+            var buf: array[Char, 4096];
+            if Posix.getcwd(buf~ptr~cast[CharsPtr], 4096~cast[ArchWord]) != 0 dir = buf~ptr~cast[CharsPtr];
+        }
+        if dir.getLength() == 0 return dir;
+        return Restarter.normalizeDir(dir, empty);
+    }
+
     func main() {
         var args: Array[String] = getScriptArgs();
         var options: Options;
+        var checkMode: Bool = false;
+        var verbose: Bool = false;
+        var paths: Array[String];
         for i: ArchInt = 0, i < args.getLength(), ++i {
             if args(i) == "--no-preload" {
                 options.preload = false;
@@ -49,11 +70,26 @@ import "AlususLsp";
                 options.watch = true;
             } else if args(i) == "--load-timeout" && i + 1 < args.getLength() {
                 options.loadTimeout = String.parseInt(args(++i).buf);
-            } else if options.projectDir.getLength() == 0 {
-                options.projectDir = args(i);
-            } else if options.mainFile.getLength() == 0 {
-                options.mainFile = args(i);
+            } else if args(i) == "--check" {
+                checkMode = true;
+            } else if args(i) == "--verbose" {
+                verbose = true;
+            } else if paths.getLength() < 2 {
+                paths.add(args(i));
             }
+        }
+        var callerDir: String = getCallerDir();
+        if paths.getLength() > 0 options.projectDir = Restarter.normalizeDir(paths(0), callerDir);
+        if paths.getLength() > 1 options.mainFile = paths(1);
+
+        if checkMode {
+            // With a single path, it's the entry file, and the project's folder is the current folder.
+            if paths.getLength() == 1 {
+                options.projectDir = callerDir;
+                options.mainFile = Restarter.normalizeFile(paths(0), callerDir);
+            }
+            // Doesn't return.
+            check(options, verbose);
         }
         // Doesn't return.
         start(options);
