@@ -1,0 +1,116 @@
+import "Srl/Console";
+import "Srl/String";
+import "../AlususLsp";
+use Srl;
+
+// Tests the ranges of the document symbols and the call hierarchy items on the project in the ranges_project folder:
+// `range` covers the whole declaration, while `selectionRange` covers its name only.
+
+module LspRangesTest {
+    def ENTRY: "main-ignore.alusus";
+    def LOCALIZED: "localized-ignore.أسس";
+
+    func makeUri(file: CharsPtr): Json {
+        return Json.makeString(AlususLsp.pathToUri(Restarter.options.projectDir + file).buf);
+    }
+
+    // Formats a range with lines and columns starting from 1, as editors show them.
+    func formatRange(range: ref[Json]): String {
+        return String.format(
+            "%i:%i-%i:%i",
+            range("start")("line")~cast[Int] + 1, range("start")("character")~cast[Int] + 1,
+            range("end")("line")~cast[Int] + 1, range("end")("character")~cast[Int] + 1
+        );
+    }
+
+    func isBefore(first: ref[Json], second: ref[Json]): Bool {
+        if first("line")~cast[Int] != second("line")~cast[Int] {
+            return first("line")~cast[Int] < second("line")~cast[Int];
+        }
+        return first("character")~cast[Int] < second("character")~cast[Int];
+    }
+
+    // Returns the part of a file in a range, with line breaks shown as `|` and indentation dropped.
+    func getText(file: CharsPtr, range: ref[Json]): String {
+        var path: String = Restarter.options.projectDir + file;
+        var firstLine: Int = range("start")("line")~cast[Int];
+        var lastLine: Int = range("end")("line")~cast[Int];
+        var result: String;
+        for i: Int = firstLine, i <= lastLine, ++i {
+            var line: String = AlususLsp.getSourceLine(path, i + 1);
+            var start: ArchInt = 0;
+            var end: ArchInt = line.getLength();
+            if i == firstLine {
+                start = AlususLsp.charIndexToByteOffset(line.buf, range("start")("character")~cast[Int]);
+            }
+            if i == lastLine {
+                end = AlususLsp.charIndexToByteOffset(line.buf, range("end")("character")~cast[Int]);
+            }
+            if i > firstLine result += "|";
+            result += line.slice(start, end - start).trim().buf;
+        }
+        return result;
+    }
+
+    func printItem(file: CharsPtr, item: ref[Json], indent: ref[String]) {
+        var range: ref[Json](item("range"));
+        var selection: ref[Json](item("selectionRange"));
+        Console.print(
+            "%s%s %s, name %s: %s\n", indent.buf, item("name")~cast[String].buf, formatRange(range).buf,
+            formatRange(selection).buf, getText(file, range).buf
+        );
+        if isBefore(selection("start"), range("start")) || isBefore(range("end"), selection("end")) {
+            Console.print("The range doesn't contain the name.\n");
+        }
+    }
+
+    func printSymbols(file: CharsPtr, symbols: ref[Json], indent: String) {
+        for i: ArchInt = 0, i < symbols.getLength(), ++i {
+            printItem(file, symbols(i), indent);
+            printSymbols(file, symbols(i)("children"), indent + "  ");
+        }
+    }
+
+    func printFile(file: CharsPtr) {
+        Console.print("symbols of %s\n", file);
+        var params: Json = Json.makeObject().set("textDocument", Json.makeObject().set("uri", makeUri(file)));
+        printSymbols(file, AlususLsp.handleDocumentSymbol(params), String("  "));
+    }
+
+    func printCalls(item: ref[Json], isIncoming: Bool) {
+        var result: Json = AlususLsp.handleCalls(Json.makeObject().set("item", item), isIncoming);
+        var key: CharsPtr = "to";
+        if isIncoming key = "from";
+        for i: ArchInt = 0, i < result.getLength(), ++i {
+            printItem(ENTRY, result(i)(key), String("  "));
+            for j: ArchInt = 0, j < result(i)("fromRanges").getLength(), ++j {
+                Console.print("    at %s\n", formatRange(result(i)("fromRanges")(j)).buf);
+            }
+        }
+    }
+
+    func run {
+        Restarter.setProjectDir(Spp.astMgr.getSourceDirectoryForElement(LspRangesTest~ast) + "ranges_project/");
+        AlususLsp.setEntryFile(String(ENTRY));
+        AlususLsp.prepareLoad();
+        Core.importFile(AlususLsp.getEntryFile().buf);
+        AlususLsp.analyzeProject();
+        Console.print("diagnostics: %s\n", AlususLsp.buildDiagnostics().toString().buf);
+        printFile(ENTRY);
+        printFile(LOCALIZED);
+
+        // The position of `caller`.
+        var params: Json = Json.makeObject()
+            .set("textDocument", Json.makeObject().set("uri", makeUri(ENTRY)))
+            .set("position", AlususLsp.makePosition(65, 5));
+        var items: Json = AlususLsp.handlePrepareCallHierarchy(params);
+        Console.print("call hierarchy\n");
+        printItem(ENTRY, items(0), String("  "));
+        Console.print("outgoing\n");
+        printCalls(items(0), false);
+        // The caller is the file, whose range is empty.
+        Console.print("incoming\n");
+        printCalls(items(0), true);
+    }
+}
+LspRangesTest.run();

@@ -1478,6 +1478,242 @@
     }
 
     //==========================================================================
+    // Declaration Ranges
+
+    // Returns whether the text has `;` or `؛` at the given byte offset, and gives its length in bytes.
+    func isTerminatorAt(text: ref[String], pos: ArchInt, byteCount: ref[ArchInt]): Bool {
+        byteCount = 1;
+        if text(pos) == ';' return true;
+        byteCount = 2;
+        return text(pos)~cast[Int] == 0xD8 && text(pos + 1)~cast[Int] == 0x9B;
+    }
+
+    // If there is a literal or a comment at the given position, moves the position past it, which can be on a later
+    // line, and returns true. The position moves to the end of the file if the literal or the comment isn't closed.
+    // Lines start from 0, and `pos` is a byte offset.
+    func skipLiteralOrComment(lines: ref[Array[String]], line: ref[ArchInt], pos: ref[ArchInt]): Bool {
+        var first: Char = lines(line)(pos);
+        var second: Char = lines(line)(pos + 1);
+        if first == '#' || (first == '/' && second == '/') {
+            pos = lines(line).getLength();
+            return true;
+        }
+        var isComment: Bool = first == '/' && second == '*';
+        if !isComment && first != '"' && first != '\'' return false;
+        ++pos;
+        if isComment { ++pos }
+        while line < lines.getLength() {
+            var text: ref[String](lines(line));
+            while pos < text.getLength() {
+                var c: Char = text(pos);
+                ++pos;
+                if isComment {
+                    if c == '*' && text(pos) == '/' {
+                        ++pos;
+                        return true;
+                    }
+                } else if c == '\\' {
+                    ++pos;
+                } else if c == first {
+                    return true;
+                }
+            }
+            ++line;
+            pos = 0;
+        }
+        return true;
+    }
+
+    // Returns whether a word is a keyword that starts a declaration.
+    func isDeclarationKeyword(word: ref[String]): Bool {
+        return word == "def" or word == "عرف" or word == "عرّف" or word == "var" or word == "متغير"
+            or word == "module" or word == "وحدة" or word == "class" or word == "type" or word == "صنف"
+            or word == "func" or word == "function" or word == "دالة" or word == "دالّة"
+            or word == "macro" or word == "ماكرو" or isHandlerKeyword(word);
+    }
+
+    func isHandlerKeyword(word: ref[String]): Bool {
+        return word == "handler" or word == "عملية";
+    }
+
+    // Moves a byte offset past the word at it.
+    func skipWord(text: ref[String], pos: ref[ArchInt]) {
+        var byteCount: ArchInt;
+        while pos < text.getLength() && isIdentifierByte(text(pos)) && !isTerminatorAt(text, pos, byteCount) { ++pos }
+    }
+
+    // Moves a byte offset past the modifier at it, including its arguments, e.g. `@expname[malloc]`.
+    func skipModifier(lines: ref[Array[String]], line: ref[ArchInt], pos: ref[ArchInt]) {
+        var startLine: ArchInt = line;
+        var text: ref[String](lines(line));
+        ++pos;
+        skipWord(text, pos);
+        while text(pos) == '.' {
+            ++pos;
+            skipWord(text, pos);
+        }
+        var next: ArchInt = pos;
+        while text(next) == ' ' || text(next) == '\t' { ++next }
+        if text(next) != '[' && text(next) != '(' return;
+        pos = next;
+        var depth: Int = 0;
+        while line == startLine && pos < text.getLength() {
+            if skipLiteralOrComment(lines, line, pos) continue;
+            var c: Char = text(pos);
+            ++pos;
+            if c == '[' || c == '(' { ++depth }
+            if c == ']' || c == ')' {
+                --depth;
+                if depth == 0 return;
+            }
+        }
+    }
+
+    // Finds where the declaration that has a location record at the given byte offset starts, by including the
+    // modifiers and keywords that come directly before it on its line. The record is usually at the keyword, e.g.
+    // `def`, but the record of a handler is after it, e.g. at `this`. `isHandler` is set if the record is in a
+    // handler's declaration.
+    func findDeclarationStart(
+        lines: ref[Array[String]], line: ArchInt, recordPos: ArchInt, isHandler: ref[Bool]
+    ): ArchInt {
+        isHandler = false;
+        var text: ref[String](lines(line));
+        var start: ArchInt = -1;
+        var byteCount: ArchInt;
+        var currentLine: ArchInt = line;
+        var pos: ArchInt = 0;
+        while currentLine == line && pos < recordPos {
+            var c: Char = text(pos);
+            var tokenStart: ArchInt = pos;
+            if c == ' ' || c == '\t' {
+                ++pos;
+                continue;
+            }
+            if skipLiteralOrComment(lines, currentLine, pos) {
+                if !isHandler && (c == '"' || c == '\'') start = -1;
+                continue;
+            }
+            if c == '@' {
+                isHandler = false;
+                skipModifier(lines, currentLine, pos);
+                if start == -1 start = tokenStart;
+                continue;
+            }
+            skipWord(text, pos);
+            var word: String = text.slice(tokenStart, pos - tokenStart);
+            if !isHandler && isDeclarationKeyword(word) {
+                isHandler = isHandlerKeyword(word);
+                if start == -1 start = tokenStart;
+                continue;
+            }
+            if pos == tokenStart {
+                if isTerminatorAt(text, pos, byteCount) || c == '{' || c == '}' isHandler = false else byteCount = 1;
+                pos += byteCount;
+            }
+            // The template parameters and the type of `this` can come between `handler` and the record.
+            if !isHandler start = -1;
+        }
+        // The record is inside something that was skipped, which happens if the line starts inside a comment or a
+        // string.
+        if currentLine != line || pos > recordPos {
+            isHandler = false;
+            return recordPos;
+        }
+        if start == -1 return recordPos;
+        return start;
+    }
+
+    // Moves a position from the start of a declaration to just after its end: after the `}` of its body, with the
+    // terminator if one directly follows, or after its terminator. A declaration that has neither, as the last one in a
+    // block can, ends with its last token before the block's closing bracket. Returns false if there is no end.
+    func findDeclarationEnd(lines: ref[Array[String]], line: ref[ArchInt], pos: ref[ArchInt]): Bool {
+        var depth: Int = 0;
+        var tokenEndLine: ArchInt = line;
+        var tokenEnd: ArchInt = pos;
+        var byteCount: ArchInt;
+        while line < lines.getLength() {
+            var text: ref[String](lines(line));
+            if pos >= text.getLength() {
+                ++line;
+                pos = 0;
+                continue;
+            }
+            var c: Char = text(pos);
+            if c == ' ' || c == '\t' {
+                ++pos;
+                continue;
+            }
+            if skipLiteralOrComment(lines, line, pos) {
+                if c == '"' || c == '\'' {
+                    tokenEndLine = line;
+                    tokenEnd = pos;
+                }
+                continue;
+            }
+            if depth == 0 && isTerminatorAt(text, pos, byteCount) {
+                pos += byteCount;
+                return true;
+            }
+            if c == '(' || c == '[' || c == '{' {
+                ++depth;
+            } else if c == ')' || c == ']' || c == '}' {
+                if depth == 0 {
+                    line = tokenEndLine;
+                    pos = tokenEnd;
+                    return true;
+                }
+                --depth;
+                if depth == 0 && c == '}' {
+                    ++pos;
+                    if isTerminatorAt(text, pos, byteCount) pos += byteCount;
+                    return true;
+                }
+            }
+            ++pos;
+            tokenEndLine = line;
+            tokenEnd = pos;
+        }
+        return false;
+    }
+
+    // Makes the range of a whole declaration, given the position and length of its name (in characters, starting from
+    // 1), which the range always contains. The compiler only records where a declaration starts, so its end is found
+    // from the source code. The name's range is returned if the declaration isn't written there, as in generated code,
+    // or if its end isn't found.
+    func makeDeclarationRange(
+        definition: ref[Definition], path: ref[String], line: Int, nameColumn: Int, nameLength: Int
+    ): Json {
+        var nameRange: Json = makeRange(line, nameColumn, nameLength);
+        var lines: ref[Array[String]](getSourceFile(path).lines);
+        if line < 1 || line > lines.getLength() return nameRange;
+        // The innermost record on the line is the closest to the declaration, e.g. in a preprocess statement.
+        var records: Array[SourceLocationInfo] = getOwnLocations(definition);
+        var column: Int = 0;
+        for i: ArchInt = records.getLength() - 1, i >= 0 && column == 0, --i {
+            if records(i).line == line && records(i).filename == path.buf column = records(i).column;
+        }
+        if column == 0 return nameRange;
+
+        var text: ref[String](lines(line - 1));
+        var recordPos: ArchInt = charIndexToByteOffset(text.buf, column - 1);
+        var isHandler: Bool;
+        var start: ArchInt = findDeclarationStart(lines, line - 1, recordPos, isHandler);
+        // The names of some handlers aren't in the source code as they are, e.g. `()`, or `~init` in Arabic code.
+        if !isHandler && findWord(text, definition.name.value, recordPos) == -1 return nameRange;
+
+        var endLine: ArchInt = line - 1;
+        var end: ArchInt = start;
+        if !findDeclarationEnd(lines, endLine, end) return nameRange;
+        var startCharacter: Int = countChars(text.buf, start);
+        var endCharacter: Int = countChars(lines(endLine).buf, end);
+        if startCharacter > nameColumn - 1 return nameRange;
+        if endLine == line - 1 && endCharacter < nameColumn - 1 + nameLength return nameRange;
+        return Json.makeObject()
+            .set("start", makePosition(line - 1, startCharacter))
+            .set("end", makePosition(endLine~cast[Int], endCharacter));
+    }
+
+    //==========================================================================
     // Document Symbols
 
     // Returns whether a definition belongs in the outline: it must not be inside a function body.
@@ -1524,7 +1760,7 @@
                 .set("kind", Json.makeInt(getSymbolKind(resolveAlias(definition))));
             var detail: String = getDeclarationText(definition);
             if detail.getLength() > 0 symbol.set("detail", Json.makeString(detail.buf));
-            symbol.set("range", makeRange(entry.line, entry.column, entry.length))
+            symbol.set("range", makeDeclarationRange(definition, path, entry.line, entry.column, entry.length))
                 .set("selectionRange", makeRange(entry.line, entry.column, entry.length))
                 .set("children", Json.makeArray());
             indexesByNode.set(entry.node~cast[ArchInt], symbols.getLength());

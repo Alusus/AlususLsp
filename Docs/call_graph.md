@@ -140,6 +140,7 @@ flowchart LR
     handleCompletion --> getMemberAccess
     handleCompletion --> detectMembersLang
     handleDocumentSymbol --> getDeclarationText
+    handleDocumentSymbol --> makeDeclarationRange
 
     findTargetsAt --> findEntryAt
     findTargetsAt --> resolveIdentifier

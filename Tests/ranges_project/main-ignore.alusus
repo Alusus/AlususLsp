@@ -1,0 +1,74 @@
+import "Srl/String";
+import "compiler";
+import "localized-ignore.أسس";
+use Srl;
+
+module Ranges {
+    // A function on several lines, with brackets and terminators in its literals and comments.
+    func multiLine(
+        text: CharsPtr,
+        count: Int
+    ): Int {
+        var a: CharsPtr = "} \" } ; {";
+        var b: Char = '}'; var c: Char = '\'';
+        // A line comment }
+        # Another one };
+        /* A comment on
+           two lines } ; */
+        if count > 0 { return 1; }
+        return 0;
+    }
+
+    class Outer {
+        class Inner {
+            var value: Int;
+            @injection var other: String;
+        }
+        handler this~init() {}
+        handler this.get(): Int { return 1 }
+        handler this(i: Int): Int {
+            return i;
+        }
+        handler this + Int: Int { return value }
+        handler (this: Outer).typed(): Int { return 1; }
+        handler [T: type] this.templated(v: T): T { return v; }
+    }
+
+    def ONE: 1; @shared var two: Int = 2; /* def */ var three: array[Int, 3]; func four() {} func five() {}
+    @expname[puts] func declared(text: CharsPtr): Int;
+    def Kind: { def FIRST: "};"; def LAST: 2 /* The last. */ };
+    macro plusOne [n] n + 1;
+    def terminated: alias multiLine;
+    func commented(/* ) } */ a: Int) { /* } */ } // }
+    var arabicTerminator: Int؛ var after: Int؛
+
+    func كـلام(نص: Int) { var س: Int؛ } var بـعد: Int;
+}
+
+@merge module Ranges {
+    func merged() {
+        four();
+    }
+    @merge class Outer {
+        func added() {
+        }
+    }
+}
+
+class Generated {
+    preprocess {
+        Spp.astMgr.insertAst(ast { def generated: Int; });
+    }
+}
+
+class GeneratedInLine { preprocess { Spp.astMgr.insertAst(ast { @shared def inLine: Int; }); } }
+
+func caller() {
+    Ranges.multiLine("", 1); Ranges.four(); Ranges.five(); Ranges.كـلام(0);
+    var outer: Ranges.Outer;
+    outer.get();
+    Ranges.merged();
+}
+
+caller();
+def unterminated: 5

@@ -324,6 +324,14 @@ LANGUAGE=en alusus --opt jitCompileThread=0 Tests/lsp_call_hierarchy_test.alusus
   | diff Tests/lsp_call_hierarchy_test.alusus.output -
 ```
 
+`Tests/lsp_ranges_test.alusus` loads the project in `Tests/ranges_project/` the same way, and checks the ranges of the
+document symbols and the call hierarchy items, printing the code that each range covers:
+
+```
+LANGUAGE=en alusus --opt jitCompileThread=0 Tests/lsp_ranges_test.alusus 2>&1 \
+  | diff Tests/lsp_ranges_test.alusus.output -
+```
+
 `Tests/lsp_definitions_only_test.alusus` loads the project in `Tests/definitions_only_project/` the same way. Its entry
 file has no root statement after its imports, like a library opened as the project, and the test checks that its macro
 calls get expanded, so it has no diagnostics.

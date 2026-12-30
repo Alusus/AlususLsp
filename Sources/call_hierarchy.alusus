@@ -324,6 +324,7 @@
         var name: String;
         var detail: String;
         var kind: Int = FILE_SYMBOL_KIND;
+        var range: Json = makeRange(node.line, node.column, node.length);
         if node.definition == 0 {
             name = node.path.slice(node.path.findLast("/") + 1, node.path.getLength());
         } else {
@@ -338,13 +339,14 @@
             // The kind of a function template is the same as a function's.
             kind = 12;
             if isClassMember(node.definition~cnt) kind = 6;
+            range = makeDeclarationRange(node.definition~cnt, node.path, node.line, node.column, node.length);
         }
         return Json.makeObject()
             .set("name", Json.makeString(name.buf))
             .set("kind", Json.makeInt(kind))
             .set("detail", Json.makeString(detail.buf))
             .set("uri", Json.makeString(pathToUri(node.path).buf))
-            .set("range", makeRange(node.line, node.column, node.length))
+            .set("range", range)
             .set("selectionRange", makeRange(node.line, node.column, node.length));
     }
 

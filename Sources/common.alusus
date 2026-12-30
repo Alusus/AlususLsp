@@ -165,19 +165,25 @@
     }
 
     func findOwnLocation(node: ref[Node], result: ref[SourceLocationInfo]): Bool {
+        var locations: Array[SourceLocationInfo] = getOwnLocations(node);
+        if locations.getLength() == 0 return false;
+        result = locations(0);
+        return true;
+    }
+
+    // Returns the location records of a node, or those of its first descendant that has any.
+    func getOwnLocations(node: ref[Node]): Array[SourceLocationInfo] {
         var locations: Array[SourceLocationInfo] = node.getSourceLocations();
-        if locations.getLength() > 0 {
-            result = locations(0);
-            return true;
-        }
+        if locations.getLength() > 0 return locations;
         var container: ref[Containing[Node]](getInterface[node, Containing[Node]]);
-        if container~ptr == 0 return false;
+        if container~ptr == 0 return locations;
         for i: Int = 0, i < container.getElementCount()~cast[Int], ++i {
             var child: ref[Node](container.getElement(i));
             if child~ptr == 0 || child.owner~ptr != node~ptr continue;
-            if findOwnLocation(child, result) return true;
+            locations = getOwnLocations(child);
+            if locations.getLength() > 0 return locations;
         }
-        return false;
+        return locations;
     }
 
     func findPath(node: ref[Node]): String {
