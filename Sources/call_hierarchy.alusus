@@ -1,0 +1,426 @@
+/**
+ * @file Sources/call_hierarchy.alusus
+ * Finds which functions call each other in the user files, and answers the LSP call hierarchy requests.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * @license This file is released under Alusus Public License, Version 1.0.
+ * For details on usage and copying conditions read the full license in the
+ * accompanying license file or at <https://alusus.org/license.html>.
+ */
+//==============================================================================
+
+@merge module AlususLsp {
+    // A function that calls others or is called, or a user file, for the code that's outside functions.
+    class CallNode {
+        // Null for a file.
+        var definition: ptr[Definition];
+        var path: String;
+        var line: Int;
+        var column: Int;
+        var length: Int;
+        // Positions in `calls`.
+        var outgoing: Array[ArchInt];
+        var incoming: Array[ArchInt];
+    }
+
+    // A place in the code where a function is called, or referred to without calling it.
+    class Call {
+        var from: ref[CallNode];
+        var to: ref[CallNode];
+        var line: Int;
+        var column: Int;
+        var length: Int;
+        // Whether the function is only referred to, e.g. to be registered as a callback.
+        var isReference: Bool;
+    }
+
+    // Nodes by the position of their names in the source code, since template instances have a definition for each
+    // instance.
+    var callNodes: Map[String, SRef[CallNode]];
+    var calls: Array[SRef[Call]];
+    var areCallsCollected: Bool = false;
+
+    def CLASS_SYMBOL_KIND: 5;
+    def FILE_SYMBOL_KIND: 1;
+
+    //==========================================================================
+    // Nodes
+
+    // Returns whether a definition is of a function or a function template.
+    func isFunctionDefinition(definition: ref[Definition]): Bool {
+        var subject: ref[Node](definition.subject);
+        if subject~ptr == 0 return false;
+        if isDerivedFrom[subject, Spp.Ast.Function] return true;
+        if !isDerivedFrom[subject, Spp.Ast.Template] return false;
+        var container: ref[Containing[Node]](getInterface[subject, Containing[Node]]);
+        for i: Int = 0, i < container.getElementCount()~cast[Int], ++i {
+            var child: ref[Node](container.getElement(i));
+            if child~ptr != 0 && isDerivedFrom[child, Spp.Ast.Function] return true;
+        }
+        return false;
+    }
+
+    func getCallNodeKey(path: ref[String], line: Int, column: Int): String {
+        return String.format("%i:%i:%s", line, column, path.buf);
+    }
+
+    // Returns the node of a function, adding it if it's new. Returns a null reference if the function has no location.
+    func getFunctionNode(definition: ref[Definition]): ref[CallNode] {
+        var location: Json = getElementLocation(definition);
+        if location.isMissing() return nullRef[CallNode];
+        var path: String = uriToPath(location("uri")~cast[String]);
+        var start: ref[Json](location("range")("start"));
+        var line: Int = start("line")~cast[Int] + 1;
+        var column: Int = start("character")~cast[Int] + 1;
+        var key: String = getCallNodeKey(path, line, column);
+        var pos: ArchInt = callNodes.findPos(key);
+        if pos != -1 return callNodes.valAt(pos).obj;
+        var node: SRef[CallNode] = SRef[CallNode].construct();
+        node.definition = definition~ptr;
+        // Prefer the definition in the template over the one in its instance.
+        var entry: IndexEntry;
+        if findEntryAt(path, line, column, entry) && entry.kind == EntryKind.DEFINITION && entry.column == column {
+            node.definition = castRef[entry.node~cnt, Definition]~ptr;
+        }
+        node.path = path;
+        node.line = line;
+        node.column = column;
+        node.length = countChars(definition.name.value.buf, definition.name.value.getLength());
+        callNodes.set(key, node);
+        return node.obj;
+    }
+
+    // Returns the node of the code outside functions in a file, adding it if it's new.
+    func getFileNode(path: ref[String]): ref[CallNode] {
+        var key: String = getCallNodeKey(path, 0, 0);
+        var pos: ArchInt = callNodes.findPos(key);
+        if pos != -1 return callNodes.valAt(pos).obj;
+        var node: SRef[CallNode] = SRef[CallNode].construct();
+        node.definition = 0;
+        node.path = path;
+        node.line = 1;
+        node.column = 1;
+        node.length = 0;
+        callNodes.set(key, node);
+        return node.obj;
+    }
+
+    // Returns the node of the function that some code is in. Code in a closure or a nested function belongs to the
+    // outermost function.
+    func getCallerNode(code: ref[Node], path: ref[String]): ref[CallNode] {
+        var definition: ref[Definition](nullRef[Definition]);
+        var node: ref[Node](code.owner);
+        while node~ptr != 0 {
+            if isDerivedFrom[node, Definition] && isFunctionDefinition(castRef[node, Definition]) {
+                definition~no_deref = castRef[node, Definition];
+            }
+            node~no_deref = node.owner;
+        }
+        if definition~ptr == 0 return getFileNode(path);
+        return getFunctionNode(definition);
+    }
+
+    //==========================================================================
+    // Calls
+
+    // Finds the expression that calls the function that an identifier names, e.g. `a.b[Int](1)` for `b`. Returns a null
+    // reference if the function isn't called there.
+    func findCallExpression(identifier: ref[Node]): ref[ParamPass] {
+        var node: ref[Node](identifier);
+        if node.owner~ptr != 0 && isDerivedFrom[node.owner, LinkOperator] {
+            if castRef[node.owner, LinkOperator].second~ptr != node~ptr return nullRef[ParamPass];
+            node~no_deref = node.owner;
+        }
+        while node.owner~ptr != 0 && isDerivedFrom[node.owner, ParamPass] {
+            var paramPass: ref[ParamPass](castRef[node.owner, ParamPass]);
+            if paramPass.operand~ptr != node~ptr return nullRef[ParamPass];
+            if paramPass.type.value == BracketType.ROUND.value return paramPass;
+            node~no_deref = paramPass;
+        }
+        return nullRef[ParamPass];
+    }
+
+    func getArguments(call: ref[ParamPass]): Array[ref[Node]] {
+        var result: Array[ref[Node]];
+        var param: ref[Node](call.param);
+        if param~ptr == 0 return result;
+        if !isDerivedFrom[param, List] {
+            result.add(param);
+            return result;
+        }
+        var container: ref[Containing[Node]](getInterface[param, Containing[Node]]);
+        for i: Int = 0, i < container.getElementCount()~cast[Int], ++i result.add(container.getElement(i));
+        return result;
+    }
+
+    // Returns how well arguments match a function: the higher the better, or -1 if they don't. The compiler's own choice
+    // isn't available, so this follows it approximately: the same types are better than ones that need casting, and fixed
+    // arguments are better than variadic ones.
+    func matchArguments(definition: ref[Definition], types: ref[Array[ref[Node]]]): Int {
+        // Template functions are only used if nothing else matches.
+        if !isDerivedFrom[definition.subject, Spp.Ast.Function] return 0;
+        var functionType: ref[Spp.Ast.FunctionType](castRef[definition.subject, Spp.Ast.Function].type);
+        if functionType~ptr == 0 return 0;
+        var params: Array[ref[Node]];
+        var argTypes: ref[Node](functionType.argTypes);
+        var isVariadic: Bool = false;
+        if argTypes~ptr != 0 {
+            var container: ref[Containing[Node]](getInterface[argTypes, Containing[Node]]);
+            var first: Int = 0;
+            // Skip `this`.
+            if functionType.member.value first = 1;
+            for i: Int = first, i < container.getElementCount()~cast[Int], ++i {
+                if isDerivedFrom[container.getElement(i), Spp.Ast.ArgPack] {
+                    isVariadic = true;
+                    break;
+                }
+                params.add(container.getElement(i));
+            }
+        }
+        if types.getLength() < params.getLength() return -1;
+        if types.getLength() > params.getLength() && !isVariadic return -1;
+        var score: Int = 2;
+        if isVariadic score = 1;
+        for i: ArchInt = 0, i < params.getLength(), ++i {
+            // An argument whose type isn't known can match anything.
+            if types(i)~ptr == 0 continue;
+            var paramType: ref[Spp.Ast.Type](Spp.astMgr.traceType(params(i)));
+            if paramType~ptr == 0 continue;
+            if !Spp.astMgr.isCastableTo(types(i), paramType, true) return -1;
+            ++score;
+            var argType: ref[Node](getContentType(types(i)));
+            var expectedType: ref[Node](getContentType(paramType));
+            if argType~ptr == expectedType~ptr score += 2
+            // The type of a literal has the smallest size that fits it, so `0` doesn't have the same type as `Int`.
+            else if isDerivedFrom[argType, Spp.Ast.IntegerType] && isDerivedFrom[expectedType, Spp.Ast.IntegerType] {
+                ++score;
+            }
+        }
+        return score;
+    }
+
+    // Returns a type without its references.
+    func getContentType(type: ref[Node]): ref[Node] {
+        if !isDerivedFrom[type, Spp.Ast.Type] return type;
+        var content: ref[Spp.Ast.Type](Spp.astMgr.tryGetDeepReferenceContentType(castRef[type, Spp.Ast.Type]));
+        if content~ptr == 0 return type;
+        return content;
+    }
+
+    // Keeps only the functions that best match a call's arguments, out of ones with the same name.
+    func chooseOverload(call: ref[ParamPass], functions: ref[Array[ref[Definition]]]) {
+        if functions.getLength() < 2 return;
+        var arguments: Array[ref[Node]] = getArguments(call);
+        var types: Array[ref[Node]];
+        for i: ArchInt = 0, i < arguments.getLength(), ++i types.add(computeType(arguments(i)));
+        var best: Array[ref[Definition]];
+        var bestScore: Int = 0;
+        for i: ArchInt = 0, i < functions.getLength(), ++i {
+            var score: Int = matchArguments(functions(i), types);
+            if score < bestScore continue;
+            if score > bestScore best.clear();
+            bestScore = score;
+            best.add(functions(i));
+        }
+        if best.getLength() == 0 return;
+        // The functions start from the nearest scope, which hides the matching functions of the scopes around it.
+        functions.clear();
+        for i: ArchInt = 0, i < best.getLength(), ++i {
+            if best(i).owner~ptr == best(0).owner~ptr functions.add(best(i));
+        }
+    }
+
+    // Adds the constructors of the class that's being constructed by a call, e.g. `Point(1, 2)` or
+    // `var p: Point(1, 2)`.
+    func findConstructors(callee: ref[Node], functions: ref[Array[ref[Definition]]]) {
+        if !isSeekable(callee) return;
+        var scope: ref[Node](getMembersScope(castRef[Spp.astMgr.traceType(callee), Node]));
+        if scope~ptr == 0 return;
+        var container: ref[Containing[Node]](getInterface[scope, Containing[Node]]);
+        for i: Int = 0, i < container.getElementCount()~cast[Int], ++i {
+            var child: ref[Node](container.getElement(i));
+            if child~ptr == 0 || !isDerivedFrom[child, Definition] continue;
+            var definition: ref[Definition](castRef[child, Definition]);
+            if definition.name.value == "~init" && isFunctionDefinition(definition) functions.add(definition);
+        }
+    }
+
+    // Finds the functions that an identifier calls or refers to. There can be more than one if the arguments don't tell
+    // which one is called.
+    func findCallees(identifier: ref[Node], isReference: ref[Bool]): Array[ref[Definition]] {
+        var functions: Array[ref[Definition]];
+        var isClass: Bool = false;
+        var targets: Array[ref[Node]] = resolveIdentifier(identifier);
+        for i: ArchInt = 0, i < targets.getLength(), ++i {
+            var definition: ref[Definition](getOwningDefinition(targets(i)));
+            if definition~ptr != 0 definition~no_deref = resolveAlias(definition);
+            if definition~ptr != 0 && isFunctionDefinition(definition) {
+                functions.add(definition);
+            } else if i == 0 {
+                // The targets start from the nearest scope, so a variable or an argument hides the functions outside its
+                // function that have the same name.
+                if definition~ptr == 0 || getSymbolKind(definition) != CLASS_SYMBOL_KIND return functions;
+                isClass = true;
+            }
+        }
+        if functions.getLength() == 0 && !isClass return functions;
+        var call: ref[ParamPass](findCallExpression(identifier));
+        isReference = call~ptr == 0;
+        if call~ptr == 0 return functions;
+        if functions.getLength() == 0 findConstructors(call.operand, functions);
+        chooseOverload(call, functions);
+        return functions;
+    }
+
+    // An alias gives a function another name, which doesn't use the function.
+    func isInAlias(node: ref[Node]): Bool {
+        var owner: ref[Node](node.owner);
+        while owner~ptr != 0 && !isDerivedFrom[owner, Definition] {
+            if isDerivedFrom[owner, Core.Ast.Alias] return true;
+            owner~no_deref = owner.owner;
+        }
+        return false;
+    }
+
+    // Finds all the calls in the user files. It's only done when it's first needed, since it resolves every identifier.
+    func collectCalls() {
+        if areCallsCollected return;
+        areCallsCollected = true;
+        for i: ArchInt = 0, i < fileIndexes.getLength(), ++i {
+            var path: ref[String](fileIndexes.keyAt(i));
+            var entries: ref[Array[IndexEntry]](fileIndexes.valAt(i).entries);
+            for j: ArchInt = 0, j < entries.getLength(), ++j {
+                var entry: ref[IndexEntry](entries(j));
+                if entry.kind != EntryKind.IDENTIFIER continue;
+                var isReference: Bool = false;
+                var callees: Array[ref[Definition]] = findCallees(entry.node~cnt, isReference);
+                if callees.getLength() == 0 || isInAlias(entry.node~cnt) continue;
+                var from: ref[CallNode](getCallerNode(entry.node~cnt, path));
+                if from~ptr == 0 continue;
+                for k: ArchInt = 0, k < callees.getLength(), ++k {
+                    var to: ref[CallNode](getFunctionNode(callees(k)));
+                    if to~ptr == 0 continue;
+                    var call: SRef[Call] = SRef[Call].construct();
+                    call.from~no_deref = from;
+                    call.to~no_deref = to;
+                    call.line = entry.line;
+                    call.column = entry.column;
+                    call.length = entry.length;
+                    call.isReference = isReference;
+                    from.outgoing.add(calls.getLength());
+                    to.incoming.add(calls.getLength());
+                    calls.add(call);
+                }
+            }
+        }
+    }
+
+    //==========================================================================
+    // Requests
+
+    // Makes the CallHierarchyItem of a node. The detail is the full name of the class or the module it's in.
+    func makeCallItem(node: ref[CallNode]): Json {
+        var name: String;
+        var detail: String;
+        var kind: Int = FILE_SYMBOL_KIND;
+        if node.definition == 0 {
+            name = node.path.slice(node.path.findLast("/") + 1, node.path.getLength());
+        } else {
+            name = node.definition~cnt.name.value;
+            var lang: String;
+            detail = getQualifiedName(node.definition~cnt, lang);
+            if detail.getLength() > name.getLength() {
+                detail = detail.slice(0, detail.getLength() - name.getLength() - 1);
+            } else {
+                detail = "";
+            }
+            // The kind of a function template is the same as a function's.
+            kind = 12;
+            if isClassMember(node.definition~cnt) kind = 6;
+        }
+        return Json.makeObject()
+            .set("name", Json.makeString(name.buf))
+            .set("kind", Json.makeInt(kind))
+            .set("detail", Json.makeString(detail.buf))
+            .set("uri", Json.makeString(pathToUri(node.path).buf))
+            .set("range", makeRange(node.line, node.column, node.length))
+            .set("selectionRange", makeRange(node.line, node.column, node.length));
+    }
+
+    // Handles the `textDocument/prepareCallHierarchy` LSP request: returns the functions at a position.
+    func handlePrepareCallHierarchy(params: ref[Json]): Json {
+        var path: String = uriToPath(params("textDocument")("uri")~cast[String]);
+        var position: ref[Json](params("position"));
+        if position.isMissing() return Json.makeNull();
+        var entry: IndexEntry;
+        if !findEntryAt(path, position("line")~cast[Int] + 1, position("character")~cast[Int] + 1, entry) {
+            return Json.makeNull();
+        }
+        var functions: Array[ref[Definition]];
+        if entry.kind == EntryKind.IDENTIFIER {
+            var isReference: Bool = false;
+            functions = findCallees(entry.node~cnt, isReference);
+        } else if entry.kind == EntryKind.DEFINITION {
+            var definition: ref[Definition](resolveAlias(castRef[entry.node~cnt, Definition]));
+            if isFunctionDefinition(definition) functions.add(definition);
+        }
+        if functions.getLength() == 0 return Json.makeNull();
+        var result: Json = Json.makeArray();
+        for i: ArchInt = 0, i < functions.getLength(), ++i {
+            var node: ref[CallNode](getFunctionNode(functions(i)));
+            if node~ptr != 0 result.add(makeCallItem(node));
+        }
+        return result;
+    }
+
+    // Handles the `callHierarchy/incomingCalls` and `callHierarchy/outgoingCalls` LSP requests: returns the functions
+    // that call an item, or that it calls, with the places of the calls. If the parameters have `includeReferences`,
+    // which isn't a part of LSP, the functions that are only referred to are returned too, with `isReference` set.
+    func handleCalls(params: ref[Json], isIncoming: Bool): Json {
+        collectCalls();
+        var item: ref[Json](params("item"));
+        if !item.isObject() return Json.makeNull();
+        var path: String = uriToPath(item("uri")~cast[String]);
+        var start: ref[Json](item("selectionRange")("start"));
+        var key: String = getCallNodeKey(path, start("line")~cast[Int] + 1, start("character")~cast[Int] + 1);
+        if item("kind")~cast[Int] == FILE_SYMBOL_KIND key = getCallNodeKey(path, 0, 0);
+        var result: Json = Json.makeArray();
+        var pos: ArchInt = callNodes.findPos(key);
+        if pos == -1 return result;
+        var node: ref[CallNode](callNodes.valAt(pos).obj);
+        var includeReferences: Bool = params.has("includeReferences") && params("includeReferences")~cast[Bool];
+        var callIndexes: ref[Array[ArchInt]](node.outgoing);
+        if isIncoming callIndexes~no_deref = node.incoming;
+
+        // The calls between the same two functions are returned together.
+        var others: Array[ref[CallNode]];
+        var areReferences: Array[Bool];
+        var ranges: Array[Json];
+        for i: ArchInt = 0, i < callIndexes.getLength(), ++i {
+            var call: ref[Call](calls(callIndexes(i)).obj);
+            if call.isReference && !includeReferences continue;
+            var other: ref[CallNode](call.to);
+            if isIncoming other~no_deref = call.from;
+            var index: ArchInt = -1;
+            for j: ArchInt = 0, j < others.getLength(), ++j {
+                if others(j)~ptr == other~ptr && areReferences(j) == call.isReference index = j;
+            }
+            if index == -1 {
+                index = others.getLength();
+                others.add(other);
+                areReferences.add(call.isReference);
+                ranges.add(Json.makeArray());
+            }
+            ranges(index).add(makeRange(call.line, call.column, call.length));
+        }
+        for i: ArchInt = 0, i < others.getLength(), ++i {
+            var entry: Json = Json.makeObject();
+            if isIncoming entry.set("from", makeCallItem(others(i))) else entry.set("to", makeCallItem(others(i)));
+            entry.set("fromRanges", ranges(i));
+            if areReferences(i) entry.set("isReference", Json.makeBool(true));
+            result.add(entry);
+        }
+        return result;
+    }
+}

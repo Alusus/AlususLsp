@@ -32,6 +32,7 @@ import "Sources/server";
 import "Sources/worker";
 import "Sources/check";
 import "Sources/analysis";
+import "Sources/call_hierarchy";
 import "Sources/CompletionCollector";
 import "Sources/Transport";
 import "Sources/keywords";

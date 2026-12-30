@@ -309,6 +309,7 @@
             .set("hoverProvider", Json.makeBool(true))
             .set("definitionProvider", Json.makeBool(true))
             .set("documentSymbolProvider", Json.makeBool(true))
+            .set("callHierarchyProvider", Json.makeBool(true))
             .set("completionProvider", Json.makeObject().set(
                 "triggerCharacters", Json.makeArray().add(Json.makeString("."))
             ))
@@ -392,7 +393,8 @@
             params.set("linePrefix", Json.makeString(linePrefix.buf));
             forwardRequest(message);
         } else if method == "textDocument/hover" || method == "textDocument/definition"
-        || method == "textDocument/documentSymbol" {
+        || method == "textDocument/documentSymbol" || method == "textDocument/prepareCallHierarchy"
+        || method == "callHierarchy/incomingCalls" || method == "callHierarchy/outgoingCalls" {
             forwardRequest(message);
         } else if isRequest {
             sendError(message("id"), -32601, "Method not supported.");

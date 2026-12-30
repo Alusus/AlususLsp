@@ -23,6 +23,9 @@
         if method == "textDocument/definition" return handleDefinition(params);
         if method == "textDocument/completion" return handleCompletion(params);
         if method == "textDocument/documentSymbol" return handleDocumentSymbol(params);
+        if method == "textDocument/prepareCallHierarchy" return handlePrepareCallHierarchy(params);
+        if method == "callHierarchy/incomingCalls" return handleCalls(params, true);
+        if method == "callHierarchy/outgoingCalls" return handleCalls(params, false);
         return Json.makeNull();
     }
 

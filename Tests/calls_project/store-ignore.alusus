@@ -1,0 +1,43 @@
+import "Srl/String";
+import "Srl/Array";
+import "Srl/refs";
+use Srl;
+
+module Stores {
+    class Child {
+        handler this.refresh() {}
+    }
+
+    class Store {
+        var items: Array[Int];
+        @injection var child: Child;
+        handler this~init() {}
+        handler this~init(size: Int) { this.reset() }
+        handler this.reset() { this.items.clear() }
+        handler this.add(item: Int) {
+            this.items.add(item);
+            this.save();
+        }
+        handler this.add(name: CharsPtr) { this.add(0) }
+        handler this.save() {
+            this.child.refresh();
+            this.refresh();
+            validate(this);
+        }
+        func validate(store: ref[Store]) {}
+        handler this~init(other: ref[Store]) {}
+        func create(): Store { return Store(5) }
+    }
+
+    class Box [T: type] {
+        var value: T;
+        handler this.put(v: T) { this.value = v; this.check() }
+        handler this.check() {}
+    }
+
+    func pick [T: type] (a: T, b: T): T { return pickFirst(a, b) }
+    func pickFirst(a: Int, b: Int): Int { return a }
+
+    func نـفذ() { helper() }
+    func helper() { نـفذ() }
+}

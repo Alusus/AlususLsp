@@ -1,0 +1,61 @@
+import "Srl/String";
+import "Srl/Array";
+import "Srl/refs";
+import "closure";
+import "store-ignore.alusus";
+use Srl;
+
+module App {
+    use Stores;
+    var stores: Array[Store];
+
+    func log(message: CharsPtr) {}
+    func log(value: Int) {}
+    func log(first: Int, second: Int) { log(first); log(second) }
+
+    func onEvent(code: Int) { log("event") }
+
+    func listen(callback: ptr[func (code: Int)]) { callback(1) }
+
+    func later(callback: closure (code: Int)) { callback(1) }
+
+    func fact(n: Int): Int {
+        if n < 2 return 1;
+        return n * fact(n - 1);
+    }
+
+    func start() {
+        var store: Store;
+        store.add(1);
+        store.add("two");
+        store.items(0) = fact(3);
+        stores(0).save();
+        stores(0).child.refresh();
+        listen(onEvent~ptr);
+        var shared: SRef[Store] = SRef[Store].construct();
+        shared.save();
+        Store.create().save();
+        var box: Box[Int];
+        box.put(5);
+        log(pick[Int](1, 2));
+        store.child.refresh();
+        helper();
+        Inner.run(1);
+        later(closure (code: Int) { log(fact(code)) });
+    }
+
+    module Inner {
+        func listen(callback: ptr[func (code: Int)]) {}
+
+        // The nearest `listen` is the one that's called, and the variable and the argument hide the functions that have
+        // their names.
+        func run(log: Int): Int {
+            var fact: Array[Int];
+            fact.add(log);
+            listen(onEvent~ptr);
+            return fact(0) + log;
+        }
+    }
+}
+
+App.start();

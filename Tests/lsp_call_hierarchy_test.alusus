@@ -1,0 +1,82 @@
+import "Srl/Console";
+import "Srl/String";
+import "../AlususLsp";
+use Srl;
+
+// Tests the call hierarchy requests on the project in the calls_project folder, which covers overloads, constructors,
+// templates, callbacks, and members reached in different ways.
+
+module LspCallHierarchyTest {
+    def ENTRY: "main-ignore.alusus";
+    def STORE: "store-ignore.alusus";
+
+    func makeUri(file: CharsPtr): Json {
+        return Json.makeString(AlususLsp.pathToUri(Restarter.options.projectDir + file).buf);
+    }
+
+    // Prints a function as `owner.name:line`.
+    func describe(item: ref[Json]): String {
+        var detail: String = item("detail");
+        if detail.getLength() > 0 detail += ".";
+        return String.format(
+            "%s%s:%i", detail.buf, item("name")~cast[String].buf,
+            item("selectionRange")("start")("line")~cast[Int] + 1
+        );
+    }
+
+    func printCalls(item: ref[Json], isIncoming: Bool) {
+        var result: Json = AlususLsp.handleCalls(
+            Json.makeObject().set("item", item).set("includeReferences", Json.makeBool(true)), isIncoming
+        );
+        for i: ArchInt = 0, i < result.getLength(), ++i {
+            var label: CharsPtr = "calls";
+            if isIncoming label = "called by";
+            if result(i).has("isReference") label = "refers to";
+            if result(i).has("isReference") && isIncoming label = "referred to by";
+            var other: ref[Json](result(i)("to"));
+            if isIncoming other~no_deref = result(i)("from");
+            Console.print(
+                "    %s %s (%i places)\n", label, describe(other).buf, result(i)("fromRanges").getLength()~cast[Int]
+            );
+        }
+    }
+
+    // Prints the calls of all the functions in a file, from the document's symbols.
+    func printSymbols(file: CharsPtr, symbols: ref[Json]) {
+        for i: ArchInt = 0, i < symbols.getLength(), ++i {
+            var params: Json = Json.makeObject()
+                .set("textDocument", Json.makeObject().set("uri", makeUri(file)))
+                .set("position", symbols(i)("selectionRange")("start"));
+            var items: Json = AlususLsp.handlePrepareCallHierarchy(params);
+            for j: ArchInt = 0, j < items.getLength(), ++j {
+                Console.print("%s\n", describe(items(j)).buf);
+                printCalls(items(j), false);
+                printCalls(items(j), true);
+            }
+            printSymbols(file, symbols(i)("children"));
+        }
+    }
+
+    func printFile(file: CharsPtr) {
+        var params: Json = Json.makeObject().set("textDocument", Json.makeObject().set("uri", makeUri(file)));
+        printSymbols(file, AlususLsp.handleDocumentSymbol(params));
+    }
+
+    func run {
+        Restarter.setProjectDir(Spp.astMgr.getSourceDirectoryForElement(LspCallHierarchyTest~ast) + "calls_project/");
+        AlususLsp.setEntryFile(String(ENTRY));
+        AlususLsp.prepareLoad();
+        Core.importFile(AlususLsp.getEntryFile().buf);
+        AlususLsp.analyzeProject();
+        Console.print("diagnostics: %s\n", AlususLsp.buildDiagnostics().toString().buf);
+        printFile(ENTRY);
+        printFile(STORE);
+        // Code outside functions belongs to its file.
+        var file: Json = Json.makeObject()
+            .set("name", Json.makeString(ENTRY)).set("kind", Json.makeInt(1)).set("uri", makeUri(ENTRY))
+            .set("selectionRange", AlususLsp.makeRange(1, 1, 0));
+        Console.print("%s\n", ENTRY);
+        printCalls(file, false);
+    }
+}
+LspCallHierarchyTest.run();

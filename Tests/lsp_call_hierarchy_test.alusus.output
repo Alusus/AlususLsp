@@ -1,0 +1,87 @@
+diagnostics: []
+App.log:12
+    called by App.onEvent:16 (1 places)
+App.log:13
+    called by App.log:14 (2 places)
+    called by App.start:27 (2 places)
+App.log:14
+    calls App.log:13 (2 places)
+App.onEvent:16
+    calls App.log:12 (1 places)
+    referred to by App.start:27 (1 places)
+    referred to by App.Inner.run:52 (1 places)
+App.listen:18
+    called by App.start:27 (1 places)
+App.later:20
+    called by App.start:27 (1 places)
+App.fact:22
+    calls App.fact:22 (1 places)
+    called by App.fact:22 (1 places)
+    called by App.start:27 (2 places)
+App.start:27
+    calls Stores.Store.add:17 (1 places)
+    calls Stores.Store.add:21 (1 places)
+    calls App.fact:22 (2 places)
+    calls Stores.Store.save:22 (3 places)
+    calls Stores.Child.refresh:8 (2 places)
+    calls App.listen:18 (1 places)
+    refers to App.onEvent:16 (1 places)
+    calls Srl.SRef.construct:125 (1 places)
+    calls Stores.Store.create:29 (1 places)
+    calls Stores.Box.put:34 (1 places)
+    calls App.log:13 (2 places)
+    calls Stores.pick:38 (1 places)
+    calls Stores.helper:42 (1 places)
+    calls App.Inner.run:52 (1 places)
+    calls App.later:20 (1 places)
+    called by main-ignore.alusus:1 (1 places)
+App.Inner.listen:48
+    called by App.Inner.run:52 (1 places)
+App.Inner.run:52
+    calls Srl.Array.add:107 (1 places)
+    calls App.Inner.listen:48 (1 places)
+    refers to App.onEvent:16 (1 places)
+    called by App.start:27 (1 places)
+Stores.Child.refresh:8
+    called by Stores.Store.save:22 (2 places)
+    called by App.start:27 (2 places)
+Stores.Store.reset:16
+    calls Srl.Array.clear:166 (1 places)
+    called by Stores.Store.~init:15 (1 places)
+Stores.Store.add:17
+    calls Srl.Array.add:107 (1 places)
+    calls Stores.Store.save:22 (1 places)
+    called by Stores.Store.add:21 (1 places)
+    called by App.start:27 (1 places)
+Stores.Store.add:21
+    calls Stores.Store.add:17 (1 places)
+    called by App.start:27 (1 places)
+Stores.Store.save:22
+    calls Stores.Child.refresh:8 (2 places)
+    calls Stores.Store.validate:27 (1 places)
+    called by Stores.Store.add:17 (1 places)
+    called by App.start:27 (3 places)
+Stores.Store.validate:27
+    called by Stores.Store.save:22 (1 places)
+Stores.Store.create:29
+    calls Stores.Store.~init:15 (1 places)
+    called by App.start:27 (1 places)
+Stores.Box.put:34
+    calls Stores.Box.check:35 (1 places)
+    called by App.start:27 (1 places)
+Stores.Box.check:35
+    called by Stores.Box.put:34 (1 places)
+Stores.pick:38
+    calls Stores.pickFirst:39 (1 places)
+    called by App.start:27 (1 places)
+Stores.pickFirst:39
+    called by Stores.pick:38 (1 places)
+Stores.نـفذ:41
+    calls Stores.helper:42 (1 places)
+    called by Stores.helper:42 (1 places)
+Stores.helper:42
+    calls Stores.نـفذ:41 (1 places)
+    called by Stores.نـفذ:41 (1 places)
+    called by App.start:27 (1 places)
+main-ignore.alusus
+    calls App.start:27 (1 places)
